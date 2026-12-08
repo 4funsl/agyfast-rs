@@ -41,6 +41,12 @@ pub fn canonical(path: &Path) -> PathBuf {
     if let Ok(p) = path.canonicalize() {
         return simplify(p);
     }
+    // `/` is a literal in a verbatim path; rebuilding it under a plain prefix would make `x/../y` a separator walk.
+    // Kept verbatim, its prefix never matches the plain cwd, so the write guard refuses it.
+    #[cfg(windows)]
+    if path.to_str().is_some_and(|s| s.starts_with(r"\\?\") && s.contains('/')) {
+        return path.to_path_buf();
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
