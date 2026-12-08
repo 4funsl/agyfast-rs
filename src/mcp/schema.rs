@@ -31,9 +31,9 @@ pub fn tools() -> Value {
                         "outputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
                         "sortBy": {"type": "string", "enum": ["path", "mtime"]},
                         "caseSensitive": {"type": "boolean"},
-                        "contextLines": {"type": "integer", "minimum": 0, "maximum": 5},
+                        "contextLines": {"type": "integer", "description": "0-5, larger is clamped; use definition: true for whole functions."},
                         "definition": {"type": "boolean", "description": "Show each hit's whole enclosing definition (<=60 lines, else ±10) instead of contextLines."},
-                        "maxResults": {"type": "integer", "minimum": 1, "maximum": 200}
+                        "maxResults": {"type": "integer", "description": "1-200."}
                     }
                 }},
                 "maxChars": max_chars
@@ -59,7 +59,7 @@ pub fn tools() -> Value {
                         "hunks": {"type": "array", "items": {"type": "object", "required": ["target", "replacement"], "properties": {
                             "target": {"type": "string", "description": "Exact text; must match once unless replaceAll."},
                             "replacement": {"type": "string"},
-                            "startLine": {"type": "integer", "description": "1-based hint narrowing the search."},
+                            "startLine": {"type": "integer", "description": "Strict 1-based range with endLine; the target must lie inside it. Omit unless the target matches more than once."},
                             "endLine": {"type": "integer"},
                             "replaceAll": {"type": "boolean"}
                         }}},
@@ -71,7 +71,7 @@ pub fn tools() -> Value {
                 "bestEffort": {"type": "boolean", "description": "Write the files that match even if others fail."},
                 "verify": {"type": "string", "description": "Run after writing; `&&` steps run in order, each compressed, e.g. `cargo check --all-targets && cargo test`. Pass every check here; don't rerun them."},
                 "verifyTimeoutSec": {"type": "integer"},
-                "maxVerifyChars": {"type": "integer", "minimum": 300, "maximum": 7500}
+                "maxVerifyChars": {"type": "integer", "description": "300-7500."}
             }),
         ),
         tool(
@@ -87,7 +87,7 @@ pub fn tools() -> Value {
                         "timeoutSec": {"type": "integer"}
                     }
                 }},
-                "concurrency": {"type": "integer", "minimum": 1, "maximum": 8},
+                "concurrency": {"type": "integer", "description": "1-8."},
                 "timeoutSec": {"type": "integer"},
                 "outputMode": {"type": "string", "enum": ["compact", "full"], "description": "full: show passing output too."},
                 "maxChars": max_chars
