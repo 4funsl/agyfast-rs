@@ -111,8 +111,13 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
                 continue;
             }
             let mut s = e.lines.0;
-            while s > 1 && ["#", "//", "@"].iter().any(|p| lines[s - 2].trim_start().starts_with(p)) {
+            // `/*` and `*` climb over block doc comments (` * text`, ` */`).
+            while s > 1 && ["#", "//", "@", "/*", "*"].iter().any(|p| lines[s - 2].trim_start().starts_with(p)) {
                 s -= 1;
+            }
+            // A run that starts at `*` never reached its `/*`: those lines are not a comment.
+            while s < e.lines.0 && lines[s - 1].trim_start().starts_with('*') {
+                s += 1;
             }
             ranges.push(Ok((s as i64, e.lines.1 as i64)));
             found = true;
@@ -518,6 +523,23 @@ mod tests {
         assert!(defs(&files, &["a.ts#Server.start"]).contains("--- L6-9 ---\n6:   @get()"));
         assert!(defs(&files, &["b.py#Worker.run"]).contains("--- L2-5 ---\n2:     # Runs.\n3:     @property"));
         assert!(defs(&[("n.md", "# T\n")], &["n.md#T"]).starts_with("No grammar for `.md` files"));
+    }
+
+    #[cfg(all(feature = "lang-ts", feature = "lang-rust"))]
+    #[test]
+    fn names_include_block_doc_comments() {
+        let ts = "/**\n * Server.\n */\nexport class Server {\n  /** inner */\n  start() {\n    return 1;\n  }\n}\n";
+        let rs = "/// Doc line.\n/** Block\n */\n#[inline]\nfn g() {\n}\n\n/** Apart. */\n\nfn h() {}\n";
+        let files = [("a.ts", ts), ("e.rs", rs)];
+        assert!(defs(&files, &["a.ts#Server"]).contains("--- L1-9 ---\n1: /**\n2:  * Server.\n3:  */\n4: export class Server {"));
+        assert!(defs(&files, &["a.ts#start"]).contains("--- L5-8 ---\n5:   /** inner */\n6:   start() {"));
+        assert!(defs(&files, &["e.rs#g"]).contains("--- L1-6 ---\n1: /// Doc line."));
+        // A blank line ends the run.
+        assert!(defs(&files, &["e.rs#h"]).contains("--- L10-10 ---\n10: fn h() {}"));
+        // A `*` run that never reaches its `/*` is not a comment: a commented-out function's `*/`, a continued expression.
+        let stray = [("c.ts", "/* old:\nfunction legacy() {}\n*/\nfunction current() {}\n"), ("d.ts", "const a = 2\n  * 3;\nfunction f() {}\n")];
+        assert!(defs(&stray, &["c.ts#current"]).contains("--- L4-4 ---\n4: function current() {}"));
+        assert!(defs(&stray, &["d.ts#f"]).contains("--- L3-3 ---\n3: function f() {}"));
     }
 
     #[test]

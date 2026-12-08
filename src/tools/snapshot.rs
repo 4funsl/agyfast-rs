@@ -13,14 +13,16 @@ const GIT_TIMEOUT: Duration = Duration::from_millis(800);
 const GIT_CAP: usize = 64 * 1024;
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "venv", "__pycache__", "vendor"];
 
-/// `git` with the programs a repository can configure (pager, fsmonitor, external diff, signing,
-/// and the clean/smudge drivers named in `filters`, from `git_filters`) switched off.
+/// `git` with the programs a repository can configure (pager, fsmonitor, external diff, signing, hooks,
+/// and the clean/smudge drivers named in `filters`, from `git_filters`) switched off. Submodule worktrees
+/// are not inspected, so their own filters never run: a submodule whose only change is in its worktree is
+/// not listed as modified; a changed submodule commit still is.
 pub(crate) fn git_command(cwd: &Path, filters: &[String]) -> Command {
     let mut c = Command::new("git");
     c.args(["--no-pager", "--no-optional-locks"])
         .args(
             ["core.fsmonitor=false", "core.quotePath=false", "core.pager=cat", "diff.external=", "gpg.program=false",
-             "gpg.openpgp.program=false", "gpg.ssh.program=false", "gpg.x509.program=false"]
+             "gpg.openpgp.program=false", "gpg.ssh.program=false", "gpg.x509.program=false", "core.hooksPath=/dev/null", "diff.ignoreSubmodules=dirty", "diff.submodule=short"]
                 .iter()
                 .flat_map(|c| ["-c", c]),
         )
@@ -33,6 +35,8 @@ pub(crate) fn git_command(cwd: &Path, filters: &[String]) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // No lazy fetch (and no transport program) in a partial clone; git before 2.44 ignores this and still fetches.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env_remove("GIT_EXTERNAL_DIFF")
         .stdin(Stdio::null());
     c
@@ -109,7 +113,7 @@ fn git_section(cwd: &Path) -> Option<String> {
     // filter list (it may run clean filters), log runs alongside.
     let deadline = Instant::now() + GIT_TIMEOUT;
     let log = git_start(git_child(cwd, &[], &["log", "--no-show-signature", "-n", "3", "--format=%h %s"]));
-    let status = git_filters(cwd, deadline).and_then(|f| git_start(git_child(cwd, &f, &["status", "--porcelain=v1", "--branch"])));
+    let status = git_filters(cwd, deadline).and_then(|f| git_start(git_child(cwd, &f, &["status", "--ignore-submodules=dirty", "--porcelain=v1", "--branch"])));
     let status = git_finish(status, deadline);
     let log = git_finish(log, deadline);
     let mut text = String::from("Git: ");
@@ -363,6 +367,66 @@ mod tests {
         assert!(git_filters(p, Instant::now() + Duration::from_secs(10)).unwrap().contains(&"evil".to_string()));
         assert!(snapshot(p).contains("0 dirty"));
         let out = crate::tools::search::run(json!({"cwd": p, "queries": [{"type": "git", "pattern": "diff --stat"}]})).unwrap();
+        assert!(out.contains("(empty output)"), "{out}");
+        assert!(!p.join("marker").exists());
+
+        // A submodule declaring its own filter (a name the superproject does not override).
+        let s = d.path().join("subsrc");
+        std::fs::create_dir(&s).unwrap();
+        let sgit = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(&s).output().unwrap().status.success());
+        sgit(&["init", "-q"]);
+        std::fs::write(s.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+        std::fs::write(s.join("a.txt"), "x\n").unwrap();
+        sgit(&["add", "."]);
+        sgit(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"]);
+        std::fs::write(p.join(".gitignore"), "subsrc/\nmarker\n").unwrap();
+        git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", "./subsrc", "sub"]);
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sub"]);
+        let sub = p.join("sub");
+        assert!(Command::new("git").args(["config", "filter.subevil.clean", "touch submarker; cat"]).current_dir(&sub).status().unwrap().success());
+        let sbump = |t| std::fs::File::options().write(true).open(sub.join("a.txt")).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(t)).unwrap();
+        sbump(1000);
+        git(&["status"]); // the setup reaches the submodule filter without the override
+        assert!(std::fs::remove_file(sub.join("submarker")).is_ok());
+        let _ = std::fs::remove_file(p.join("marker"));
+        sbump(2000);
+        for q in ["status", "diff"] {
+            crate::tools::search::run(json!({"cwd": p, "queries": [{"type": "git", "pattern": q}]})).unwrap();
+        }
+        assert!(snapshot(p).contains("0 dirty"));
+        assert!(!sub.join("submarker").exists() && !p.join("marker").exists());
+        // A per-submodule `ignore = none` outranks diff.ignoreSubmodules; only the command line beats it.
+        git(&["config", "submodule.sub.ignore", "none"]);
+        sbump(3000);
+        for q in ["status", "diff"] {
+            crate::tools::search::run(json!({"cwd": p, "queries": [{"type": "git", "pattern": q}]})).unwrap();
+        }
+        sbump(4000);
+        assert!(snapshot(p).contains("0 dirty"));
+        assert!(!sub.join("submarker").exists() && !p.join("marker").exists());
+    }
+
+    #[test]
+    fn repo_hooks_do_not_run() {
+        let d = dir();
+        let p = d.path();
+        let git = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(p).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(p.join("a.txt"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"]);
+        let hook = p.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, "#!/bin/sh\ntouch marker\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Same content, new mtime: diff refreshes and writes the index, which fires the hook.
+        let bump = |t| std::fs::File::options().write(true).open(p.join("a.txt")).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(t)).unwrap();
+        bump(1000);
+        git(&["-c", "core.hooksPath=.git/hooks", "diff"]);
+        assert!(std::fs::remove_file(p.join("marker")).is_ok());
+        bump(2000);
+        let out = crate::tools::search::run(json!({"cwd": p, "queries": [{"type": "git", "pattern": "diff"}]})).unwrap();
         assert!(out.contains("(empty output)"), "{out}");
         assert!(!p.join("marker").exists());
     }

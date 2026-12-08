@@ -226,7 +226,10 @@ there.
 
 ### Does it send my code anywhere?
 No. It is a local stdio process that makes no network calls of its own and has no telemetry. `git` queries through
-`search` are restricted to a read-only allowlist.
+`search` are restricted to a read-only allowlist. Repository hooks and submodule filter drivers never run, partial
+clones are not fetched from (git 2.44 or newer), and the options that would inspect submodule worktrees
+(`describe --dirty`, `describe --broken`, `--ignore-submodules`, `--submodule=diff`) are refused; use
+`status --short`.
 
 ### Which languages does it understand?
 Search, edits and checks are language-agnostic. Outlines and read-by-name use tree-sitter grammars
