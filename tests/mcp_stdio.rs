@@ -53,8 +53,8 @@ fn a_non_utf8_frame_gets_a_parse_error_and_the_server_lives_on() {
 
 #[test]
 fn schema_has_no_clamp_bounds_and_the_server_clamps_or_rejects_integers() {
-    let dir = std::env::temp_dir().join(format!("agyfast-schema-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let body: String = (1..=60).map(|n| if n == 30 { "HIT\n".to_string() } else { format!("filler {n}\n") }).collect();
     std::fs::write(dir.join("a.txt"), body).unwrap();
     let search = |id: u64, ctx: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "search", "arguments": {"cwd": dir.to_str().unwrap(), "queries": [{"type": "text", "pattern": "HIT", "contextLines": ctx}]}}});
@@ -67,7 +67,6 @@ fn schema_has_no_clamp_bounds_and_the_server_clamps_or_rejects_integers() {
     drop(stdin);
     let replies: Vec<Value> = BufReader::new(child.stdout.take().unwrap()).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
     assert!(child.wait().unwrap().success());
-    std::fs::remove_dir_all(&dir).unwrap();
 
     let tools = &replies[0]["result"]["tools"];
     let field = |tool: &str, f: &str| {

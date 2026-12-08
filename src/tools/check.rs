@@ -428,7 +428,9 @@ pub fn filter(command: &str, raw: &str) -> (String, bool) {
     let (k, out) = (kind(command), clean(raw));
     // A JSON build with no result line was killed or cut; `-q $X` builds without JSON print nothing on success.
     let failed = failed(k, &out).map(|f| {
-        f || (k == Kind::Cargo && inject_json(command).is_some() && !out.contains("\"build-finished\"") && !out.contains("Finished "))
+        f || (k == Kind::Cargo && inject_json(command).is_some() && !out.contains("Finished ")
+            // a parsed record, not the text: a stream cut inside its last line has no result
+            && !out.lines().any(|l| l.contains("\"build-finished\"") && serde_json::from_str::<Value>(l).is_ok()))
     });
     let text = match failed {
         None => format!("[agyfast-rs] {command} (status not judged)\n{}", generic(&out)),
@@ -459,7 +461,8 @@ fn failed(kind: Kind, out: &str) -> Option<bool> {
             || l.starts_with("ESLint found too many warnings")
             || l.starts_with("INTERNALERROR>")
             || l.starts_with("ERROR: Wrong expression passed to") || l.starts_with("ERROR: Unknown marker") // pytest exit 4
-            || { let s = l.trim_matches(['=', ' ']); s.starts_with("no tests ran") || s.starts_with("no tests collected") }
+            // pytest's summary only (`no tests ran in 0.01s`, `no tests collected (5 deselected)`), not test output that starts alike
+            || { let s = l.trim_matches(['=', ' ']); ["no tests ran", "no tests collected"].iter().filter_map(|p| s.strip_prefix(p)).any(|r| r.is_empty() || r.starts_with(" in ") || r.starts_with(" (")) }
             // pytest summary that is only `N deselected`, optionally `, N warning(s)`, then ` in ...` (also -q)
             || l.trim_matches(['=', ' ']).split_once(" in ").is_some_and(|(c, _)| {
                 let mut p = c.split(", ");
@@ -1988,6 +1991,7 @@ error: test failed, to rerun pass `--bin demo`"##;
             ("cargo check", ""),
             ("cargo check", "    Checking demo v0.1.0 (/w)"),
             ("cargo check", r#"{"reason":"build-finished"}"#),
+            ("cargo check", r#"{"reason":"build-finished","suc"#),
             ("cargo check", r#"{"reason":"build-finished","success":"true"}"#),
             ("cargo check", "\u{feff}error: could not find Cargo.toml"),
             ("pytest -q -k nope", "3 deselected in 0.01s"),
@@ -2028,6 +2032,7 @@ error: test failed, to rerun pass `--bin demo`"##;
             ("pytest -k x", "1 passed, 5 deselected, 1 warning in 0.01s"),
             ("pytest --co -k one", "1/5 tests collected (4 deselected) in 0.01s"),
             ("pytest -s", "worker: no tests ran yet, retrying\n===== 3 passed in 0.1s ====="),
+            ("pytest -s", "no tests ran on this worker\n===== 1 passed in 0.1s ====="),
             ("npx vitest run --passWithNoTests", "No test files found, exiting with code 0"),
             ("npx eslint src", "/r/a.ts\n  9:1  warning  x  no-console\n✖ 1 problem (0 errors, 1 warning)"),
         ] {
