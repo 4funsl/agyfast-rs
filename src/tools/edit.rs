@@ -92,6 +92,11 @@ fn snippet(lines: &[&str], from: usize, count: usize) -> String {
         .collect()
 }
 
+/// 0-based index of the first target line that differs from the file when the target starts at line `at`.
+fn first_diff(lines: &[&str], tl: &[&str], at: usize) -> usize {
+    (0..tl.len()).find(|&k| lines.get(at + k) != tl.get(k)).unwrap_or(0)
+}
+
 /// Where the agent probably meant: whitespace-insensitive match first, then the
 /// most distinctive target line found verbatim (trimmed) in the file.
 fn closest(content: &str, target: &str) -> String {
@@ -109,7 +114,13 @@ fn closest(content: &str, target: &str) -> String {
         }
         if let Some(pos) = squashed.find(&want) {
             let i = sq_starts.partition_point(|&s| s <= pos).saturating_sub(1);
-            return format!(" Whitespace-insensitive match at line {} (fix indentation/spacing):{}", i + 1, snippet(&lines, i, tl.len()));
+            let k = first_diff(&lines, &tl, i);
+            return format!(
+                " Whitespace-insensitive match at line {}, first difference at line {} (fix indentation/spacing):{}",
+                i + 1,
+                i + k + 1,
+                snippet(&lines, i + k.saturating_sub(1), tl.len() - k.saturating_sub(1))
+            );
         }
     }
     let mut index: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::with_capacity(lines.len());
@@ -127,7 +138,10 @@ fn closest(content: &str, target: &str) -> String {
         .filter_map(|(idx, t)| index.get(t).map(|&(count, first)| (count, usize::MAX - t.len(), first.saturating_sub(idx))))
         .min();
     match best {
-        Some((_, _, at)) => format!(" Closest match near line {}:{}", at + 1, snippet(&lines, at, tl.len())),
+        Some((_, _, at)) => {
+            let k = first_diff(&lines, &tl, at);
+            format!(" Closest match near line {}, first difference at line {}:{}", at + 1, at + k + 1, snippet(&lines, at + k.saturating_sub(1), tl.len() - k.saturating_sub(1)))
+        }
         None => " No similar line found; re-read the file.".into(),
     }
 }
@@ -295,8 +309,13 @@ fn plan(job: &Job, cwd: &Path) -> Result<Plan, String> {
 
 /// Temp file in the target's directory, then rename over it: readers never see a partial file.
 fn write_atomic(path: &Path, bytes: &[u8], perms: Option<&Permissions>, stamp_read: Option<Stamp>, noclobber: bool, #[cfg_attr(not(windows), allow(unused_variables))] replaced: &mut bool) -> io::Result<()> {
+    #[cfg(windows)]
+    let long = cwd::long(path);
+    #[cfg(windows)]
+    let path: &Path = &long;
     let dir = path.parent().ok_or_else(|| io::Error::other("path has no parent directory"))?;
     fs::create_dir_all(dir)?;
+    // shortcut: a hostile local process that swaps a missing directory for a symlink between plan() and here can still redirect the write; closing that needs openat/O_NOFOLLOW.
     #[cfg_attr(not(unix), allow(unused_mut))] // only Unix sets permissions below
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
@@ -306,7 +325,9 @@ fn write_atomic(path: &Path, bytes: &[u8], perms: Option<&Permissions>, stamp_re
     let mut tmp = builder.tempfile_in(dir)?;
     #[cfg(windows)]
     if perms.is_some() {
-        // CopyFileEx preserves named streams. Rewrite only the unnamed stream.
+        // CopyFileEx preserves named streams. Rewrite only the unnamed stream. The hidden attribute and explicit ACLs
+        // are not kept (persist resets attributes to FILE_ATTRIBUTE_NORMAL).
+        // shortcut: no FindFirstStreamW probing, so every existing file is copied before it is rewritten
         fs::copy(path, tmp.path())?;
         if let Some(p) = perms.filter(|p| p.readonly()) {
             let mut writable = p.clone();
@@ -587,10 +608,35 @@ mod tests {
         let drift = one(json!({"target": "function target() {\n  const answer = 42;", "replacement": "x", "startLine": 1, "endLine": 40}));
         assert!(drift.contains("within lines 1-40") && drift.contains("outside range at L86-L87"), "{drift}");
         let ws = one(json!({"target": "function target() {\n    const answer = 42;", "replacement": "x"}));
-        assert!(ws.contains("Whitespace-insensitive match at line 86") && ws.contains("87:   const answer = 42;"), "{ws}");
+        assert!(ws.contains("Whitespace-insensitive match at line 86, first difference at line 87 (fix indentation/spacing):") && ws.contains("87:   const answer = 42;"), "{ws}");
         let near = one(json!({"target": "function target() {\n  const answer = 41;\n  return answer;", "replacement": "x"}));
-        assert!(near.contains("Closest match near line 86:") && near.contains("86: function target() {"), "{near}");
+        assert!(near.contains("Closest match near line 86, first difference at line 87:") && near.contains("86: function target() {"), "{near}");
         assert!(near.len() < 600, "{near}");
+    }
+
+    #[test]
+    fn hints_name_the_first_differing_line() {
+        let mut text: String = (1..=50).map(|i| format!("const p{i} = {i};\n")).collect();
+        text.push_str("function big() {\n");
+        let body: Vec<String> = (1..=30).map(|n| format!("  let value_{n} = compute({n});")).collect();
+        text.push_str(&format!("{}\n}}\n", body.join("\n")));
+        let d = setup(&[("t.js", &text), ("e.txt", "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8")]);
+        let one = |path: &str, hunk: Value| edit(&d, json!({"edits": [{"path": path, "hunks": [hunk]}]})).unwrap_err();
+        let mut ninth = body.clone();
+        ninth[8] = "  let value_9 = compute(999);".into();
+        let e = one("t.js", json!({"target": ninth.join("\n"), "replacement": "x"}));
+        assert!(e.contains("target not found. Closest match near line 52, first difference at line 60:"), "{e}");
+        assert!(e.contains("59:   let value_8") && e.contains("64:   let value_13") && !e.contains("52:") && !e.contains("65:"), "{e}");
+        let wide = one("t.js", json!({"target": ninth.join("\n"), "replacement": "x", "startLine": 40, "endLine": 100}));
+        assert!(wide.contains("target not found within lines 40-82. Closest match near line 52, first difference at line 60:"), "{wide}");
+        let mut indented = body.clone();
+        indented[19] = format!("    {}", indented[19].trim_start());
+        let e = one("t.js", json!({"target": indented.join("\n"), "replacement": "x"}));
+        assert!(e.contains("Whitespace-insensitive match at line 52, first difference at line 71 (fix indentation/spacing):"), "{e}");
+        assert!(e.contains("70:   let value_19") && e.contains("75:   let value_24") && !e.contains("52:"), "{e}");
+        let past: Vec<String> = (1..=11).map(|i| format!("line{i}")).collect();
+        let e = one("e.txt", json!({"target": past.join("\n"), "replacement": "x"}));
+        assert!(e.contains("Closest match near line 1, first difference at line 9:") && e.ends_with("8: line8"), "{e}");
     }
 
     #[test]
@@ -759,16 +805,37 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outer.path(), work.join("up")).unwrap();
-            bad.push("up/via-link.txt".into());
+            bad.extend(["up/via-link.txt", "missing/../up/via-link.txt", "a/b/../../up/x.txt"].map(String::from));
         }
         for b in &bad {
             let e = run_in(b).unwrap_err();
             assert!(e.contains("outside the working directory") && e.contains("0 files modified"), "{b}: {e}");
         }
         assert_eq!(fs::read_dir(outer.path()).unwrap().count(), 1); // only `work`
-        assert!(!outer.path().join("esc.txt").exists() && !abs_out.exists() && !outer.path().join("via-link.txt").exists());
+        assert!(!outer.path().join("esc.txt").exists() && !abs_out.exists() && !outer.path().join("via-link.txt").exists() && !outer.path().join("x.txt").exists());
         run_in(work.join("inside.txt").to_str().unwrap()).unwrap();
         assert_eq!(fs::read_to_string(work.join("inside.txt")).unwrap(), "x");
+        #[cfg(unix)]
+        {
+            let hunks = |edits: Value| run(json!({"cwd": work.to_str().unwrap(), "edits": edits}));
+            let one = |path: &str, t: &str, r: &str| json!([{"path": path, "hunks": [{"target": t, "replacement": r}]}]);
+            let secret = outer.path().join("secret.txt");
+            fs::write(&secret, "secret").unwrap();
+            std::os::unix::fs::symlink(&secret, work.join("flink")).unwrap();
+            for (path, t) in [("missing/../up/secret.txt", "secret"), ("missing/../flink", "secret")] {
+                let e = hunks(one(path, t, "X")).unwrap_err();
+                assert!(e.contains("outside the working directory") && e.contains("0 files modified"), "{path}: {e}");
+            }
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+            assert!(fs::symlink_metadata(work.join("flink")).unwrap().file_type().is_symlink());
+            fs::create_dir(work.join("realdir")).unwrap();
+            fs::write(work.join("realdir/f.txt"), "one\ntwo").unwrap();
+            std::os::unix::fs::symlink(work.join("realdir"), work.join("l2")).unwrap();
+            let both = json!([one("l2/f.txt", "one", "ONE")[0], one("missing/../l2/f.txt", "two", "TWO")[0]]);
+            let ok = hunks(both).unwrap();
+            assert!(ok.contains("Applied edits to 1 file(s):") && ok.contains("l2/f.txt: updated (2 hunks)"), "{ok}");
+            assert_eq!(fs::read_to_string(work.join("realdir/f.txt")).unwrap(), "ONE\nTWO");
+        }
     }
 
     #[test]
