@@ -362,15 +362,15 @@ pub fn sh_quote(s: &str) -> String {
 fn filterable(step: &str) -> bool {
     const RAW: &[&str] = &[
         "--message-format", "--nocapture", "--show-output", "--format", "--json", "-json", "--list", "--watch", "--help",
-        "-h", "--version", "-s", "--capture",
+        "-h", "--version", "-V", "--explain", "-s", "--capture",
     ];
     kind(step) != Kind::Generic
         && !words(step).iter().any(|(_, w)| RAW.iter().any(|f| w == f || w.strip_prefix(f).is_some_and(|r| r.starts_with('='))))
 }
 
 /// `command` with each filterable step of a plain command or `&&` chain turned
-/// into a pipeline carrying output and a NUL-delimited exit code (cargo builds get JSON diagnostics);
-/// other steps stay as written. A trailing `2>&1` on a step is dropped (the
+/// into `STEP 2>&1 | EXE cli filter 'STEP'` (cargo builds get JSON diagnostics): pass or fail
+/// comes from the output text, and the step's own exit code is lost; other steps stay as written. A trailing `2>&1` on a step is dropped (the
 /// rewrite adds its own); any other redirection or pipe leaves the command alone.
 /// `None` when nothing would change.
 fn rewrite(command: &str, exe: &str) -> Option<String> {
@@ -426,7 +426,12 @@ pub fn pre_bash_hook() {
 /// status line; pass or fail is judged from the output.
 pub fn filter(command: &str, raw: &str) -> (String, bool) {
     let (k, out) = (kind(command), clean(raw));
-    let failed = failed(k, &out);
+    // A JSON build with no result line was killed or cut; `-q $X` builds without JSON print nothing on success.
+    let failed = failed(k, &out).map(|f| {
+        f || (k == Kind::Cargo && inject_json(command).is_some() && !out.contains("Finished ")
+            // a parsed record, not the text: a stream cut inside its last line has no result
+            && !out.lines().any(|l| l.contains("\"build-finished\"") && serde_json::from_str::<Value>(l).is_ok()))
+    });
     let text = match failed {
         None => format!("[agyfast-rs] {command} (status not judged)\n{}", generic(&out)),
         Some(false) => format!("[agyfast-rs PASS] {command}: {}", summary(&compress(k, &out, budget::CAP))),
@@ -452,7 +457,17 @@ fn failed(kind: Kind, out: &str) -> Option<bool> {
             || l.split_once(": error: ").is_some_and(|(prog, _)| !prog.is_empty() && !prog.contains([' ', ':']))
             || l.starts_with("ImportError while loading conftest")
             || l.starts_with("Oops! Something went wrong") // eslint crash
-            || (l.contains("No tests found") && !l.contains("exiting with code 0")) // jest; `--passWithNoTests` exits 0
+            || (l.contains("No test files found") || l.contains("No tests found")) && !l.contains("exiting with code 0") // vitest, jest; `--passWithNoTests` exits 0
+            || l.starts_with("ESLint found too many warnings")
+            || l.starts_with("INTERNALERROR>")
+            || l.starts_with("ERROR: Wrong expression passed to") || l.starts_with("ERROR: Unknown marker") // pytest exit 4
+            // pytest's summary only (`no tests ran in 0.01s`, `no tests collected (5 deselected)`), not test output that starts alike
+            || { let s = l.trim_matches(['=', ' ']); ["no tests ran", "no tests collected"].iter().filter_map(|p| s.strip_prefix(p)).any(|r| r.is_empty() || r.starts_with(" in ") || r.starts_with(" (")) }
+            // pytest summary that is only `N deselected`, optionally `, N warning(s)`, then ` in ...` (also -q)
+            || l.trim_matches(['=', ' ']).split_once(" in ").is_some_and(|(c, _)| {
+                let mut p = c.split(", ");
+                p.next().and_then(|d| d.strip_suffix(" deselected")).is_some_and(|n| n.parse::<u64>().is_ok()) && p.all(|x| x.contains("warning"))
+            })
     };
     let passing_line = |l: &str| {
         l.ends_with(" ... ok") || l.ends_with(" PASSED") || ["--- PASS", "=== RUN"].iter().any(|p| l.starts_with(p)) || l.starts_with(['✓', '✔', '√'])
@@ -466,7 +481,7 @@ fn failed(kind: Kind, out: &str) -> Option<bool> {
         Kind::Generic => return None,
         // cargo's JSON stream ends with `build-finished`; without it (manifest or startup errors) error/missing-tool lines decide.
         Kind::Cargo => match out.lines().filter(|l| l.contains("\"build-finished\"")).filter_map(|l| serde_json::from_str::<Value>(l).ok()).next_back() {
-            Some(v) => v["success"] == false,
+            Some(v) => v["success"] != true,
             None => out.lines().map(str::trim).any(|t| error_line(t) || startup_err(t)),
         },
         Kind::Tests | Kind::Lint => out.lines().map(str::trim).any(|t| {
@@ -755,7 +770,7 @@ fn read_capped(f: &mut File) -> std::io::Result<String> {
 fn clean(s: &str) -> String {
     // `blank`: nothing kept yet, or the last kept line is empty (so the output then ends with its `\n`).
     let (mut out, mut blank) = (String::with_capacity(s.len()), true);
-    for line in s.split('\n') {
+    for line in s.trim_start_matches('\u{feff}').split('\n') {
         let frame = line.rsplit('\r').map(strip_ansi).find(|f| !f.trim().is_empty()).unwrap_or_default();
         let frame = frame.trim_end();
         if !(frame.is_empty() && blank) {
@@ -834,12 +849,12 @@ fn program(w: &[(usize, &str)]) -> usize {
     let mut i = 0;
     loop {
         let cur = word(i);
-        i += match (cur, word(i + 1)) {
+        i += match (basename(cur).to_ascii_lowercase().as_str(), word(i + 1)) {
             _ if is_env_assign(cur) => 1,
+            _ if cur.starts_with('-') && i > 0 => 1, // wrapper flags such as `npx --yes`; raw word, as basename cuts `--prefix=./a/b`
             ("env" | "npx" | "bunx" | "pnpx" | "yarn", _) => 1,
             ("pnpm" | "bun", "exec" | "dlx" | "x") | ("uv" | "poetry" | "pipenv" | "hatch", "run") => 2,
             (p, "-m") if p.starts_with("python") => 2,
-            (f, _) if f.starts_with('-') && i > 0 => 1, // wrapper flags such as `npx --yes`
             _ => return i,
         };
     }
@@ -1015,8 +1030,11 @@ fn compress_cargo(out: &str, max: usize) -> String {
     let render = |error_src: bool, warning_src: bool| {
         let mut lines = Vec::new();
         for (diags, src) in [(&errors, error_src), (&warnings, warning_src)] {
-            for (line, source) in diags {
+            for (line, source, notes) in diags {
                 lines.push(line.clone());
+                if src && !notes.is_empty() {
+                    lines.push(notes.clone());
+                }
                 if let Some((_, code)) = source.as_ref().filter(|_| src) {
                     lines.push(format!("  > {code}"));
                 }
@@ -1038,7 +1056,7 @@ fn compress_cargo(out: &str, max: usize) -> String {
 /// `file:line:col [code] message: label | suggested_fix`, plus the primary
 /// span's `file:line` and trimmed source line (none for a warning whose
 /// machine-applicable fix already says what to change).
-fn diagnostic(m: &Value) -> (String, Option<(String, String)>) {
+fn diagnostic(m: &Value) -> (String, Option<(String, String)>, String) {
     let one_line = |s: &str| s.replace('\n', "\\n");
     let span = m["spans"].as_array().and_then(|s| s.iter().find(|s| s["is_primary"] == true));
     let mut line = span.map_or(String::new(), |s| {
@@ -1071,7 +1089,19 @@ fn diagnostic(m: &Value) -> (String, Option<(String, String)>) {
     if let Some(fix) = fix {
         line += &format!(" | {fix}");
     }
-    (line, source)
+    // A spanless error (a linker failure) says what went wrong only in its notes; the linker
+    // command line (`"cc" "-arch" ...`) and its "arguments are omitted" hint are noise.
+    let mut notes = String::new();
+    if span.is_none() && m["level"].as_str().is_some_and(|l| l.starts_with("error")) {
+        for c in m["children"].as_array().into_iter().flatten().filter(|c| c["level"] == "note") {
+            let note = c["message"].as_str().unwrap_or("").replace("\r\n", "\n");
+            let argv = note.lines().next().is_some_and(|l| l.contains("\" \""));
+            if !argv && !note.starts_with("some arguments are omitted") && !note.trim().is_empty() {
+                notes += &format!("{}  {}", if notes.is_empty() { "" } else { "\n" }, fold_lines(note.trim_end().lines().collect(), 15, 5).replace('\n', "\n  "));
+            }
+        }
+    }
+    (line, source, notes)
 }
 
 /// A span's source line without indentation, cut to 100 chars around the highlight.
@@ -1123,10 +1153,15 @@ fn compress_lint(out: &str) -> String {
         let first = t.split_whitespace().next().unwrap_or("");
         let located = first.contains('.')
             && first.split([':', '(']).skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-        let file_header = !line.starts_with(char::is_whitespace) && !t.contains(' ') && t.contains(['/', '\\']) && t.contains('.');
+        // A path may hold spaces in its folders, not in its file name: `/Users/Jane Doe/app/a.ts`.
+        let path = |p: &str| !p.contains("://") && p.rsplit(['/', '\\']).next().is_some_and(|n| n.contains('.') && !n.contains(char::is_whitespace));
+        let absolute = t.starts_with(['/', '\\']) || t.get(1..3).is_some_and(|s| s == ":\\" || s == ":/");
+        let file_header =
+            !line.starts_with(char::is_whitespace) && t.contains(['/', '\\']) && t.contains('.') && (!t.contains(' ') || (absolute && path(t)));
         !t.contains('│')
             && (located
                 || file_header
+                || t.contains('━') // Biome header bars, incl. format and organizeImports headers
                 || ["error", "warning", "problem"].iter().any(|w| lower.contains(w))
                 || t.starts_with(['×', '✖'])
                 || t.starts_with("Found ")
@@ -1396,12 +1431,69 @@ error: test failed, to rerun pass `--bin demo`"##;
         let out = compress_lint(biome);
         assert!(out.starts_with("src/a.ts:1:1 lint/style/useConst") && out.contains("× This let") && out.ends_with("Found 1 error."));
         assert!(!out.contains('│') && !out.contains("Safe fix"), "{out}");
+
+        // Absolute headers may have spaces in their folders; Biome's `━` header lines stay, also without a location.
+        let headers = [
+            "/Users/Jane Doe/app/src/a.ts",
+            r"C:\Users\Jane Doe\app\a.ts",
+            r"D:\my repo\src\a.ts",
+            "C:/Program Files/app/d.ts",
+            r"\\srv\share\Jane Doe\a.ts",
+            "src/a.ts format ━━━━",
+            r"C:\my repo\src\c.ts organizeImports ━━━",
+            "src/my dir/b.ts:1:1 lint/style/useConst  FIXABLE  ━━━",
+        ];
+        let prose = ["12 // see src/a.ts", "See https://example.com/rule.md", "Check src/a.ts.", "/tmp is full. Try again", "/Users/Jane Doe/app/My File.js"];
+        let out = compress_lint(&[&headers[..], &prose[..], &["Found 2 errors."]].concat().join("\n"));
+        assert_eq!(out, format!("{}\nFound 2 errors.", headers.join("\n")));
+    }
+
+    #[test]
+    fn spanless_cargo_error_keeps_linker_notes_without_the_command_line() {
+        let note = |m: &str| json!({"children": [], "level": "note", "message": m, "spans": []});
+        let msg = |text: &str, level: &str, notes: Vec<Value>| {
+            json!({"reason": "compiler-message", "message": {"children": notes, "code": null, "level": level, "message": text, "spans": []}}).to_string()
+        };
+        let mac = msg(
+            "linking with `cc` failed: exit status: 1",
+            "error",
+            vec![
+                note(r#" "cc" "-arch" "arm64" "/tmp/x/symbols.o" "<8 object files omitted>""#),
+                note("some arguments are omitted. use `--verbose` to show all linker arguments"),
+                note("Undefined symbols for architecture arm64:\n  \"_agy_missing_symbol\", referenced from:\nld: symbol(s) not found for architecture arm64\n"),
+            ],
+        );
+        let lnk = msg(
+            "linking with `link.exe` failed: exit code: 1120",
+            "error",
+            vec![note("main.o : error LNK2019: unresolved external symbol foo referenced in function main\r\nmain.exe : fatal error LNK1120: 1 unresolved externals\r\n")],
+        );
+        let (out, failed) = filter("cargo build", &format!("{mac}\n{lnk}\n{{\"reason\":\"build-finished\",\"success\":false}}"));
+        assert!(failed, "{out}");
+        assert_eq!(
+            out,
+            "[agyfast-rs FAIL] cargo build\nlinking with `cc` failed: exit status: 1\n  Undefined symbols for architecture arm64:\n    \"_agy_missing_symbol\", referenced from:\n  ld: symbol(s) not found for architecture arm64\nlinking with `link.exe` failed: exit code: 1120\n  main.o : error LNK2019: unresolved external symbol foo referenced in function main\n  main.exe : fatal error LNK1120: 1 unresolved externals\n2 errors, 0 warnings"
+        );
+        // Quotes on a later line keep the note; a long note folds; a spanless warning shows no notes.
+        let gnu = "/usr/bin/ld: a.o: in function main:\nundefined reference to `foo`\n/usr/bin/ld: warning: \"x\" \"y\" odd\ncollect2: error: ld returned 1 exit status";
+        let long: Vec<String> = (1..=40).map(|i| format!("l{i}")).collect();
+        let out = compress_cargo(&msg("linking failed", "error", vec![note(gnu), note(&long.join("\n"))]), budget::CAP);
+        assert!(out.contains(&format!("  {}", gnu.replace('\n', "\n  "))), "{out}");
+        assert!(out.contains("  l15\n  ... [20 lines omitted] ...\n  l36\n") && !out.contains("l16"), "{out}");
+        assert_eq!(compress_cargo(&msg("odd", "warning", vec![note("hidden")]), budget::CAP), "odd\n0 errors, 1 warning");
+        let out = compress_cargo(&msg("linker `cc` not found", "error", vec![note("No such file or directory (os error 2)")]), budget::CAP);
+        assert_eq!(out, "linker `cc` not found\n  No such file or directory (os error 2)\n1 error, 0 warnings");
+        // Several binaries failing to link stay one error, and the notes are dropped before any location is.
+        let two = format!("{}\n{}", msg("linking with `cc` failed", "error", vec![note("ld: a")]), msg("linking with `cc` failed", "error", vec![note("ld: b")]));
+        assert_eq!(compress_cargo(&two, budget::CAP), "linking with `cc` failed\n  ld: a\n1 error, 0 warnings");
+        assert_eq!(compress_cargo(&two, 45), "linking with `cc` failed\n1 error, 0 warnings");
     }
 
     #[test]
     fn clean_strips_ansi_and_progress_redraws() {
         let raw = "\x1b[31mError: bad\x1b[0m\r\nprogress 10%\rprogress 100%\n\x1b]8;;http://x\x07link\x1b]8;;\x07\n\n\n\x1b[2Kdone   \n\n";
         assert_eq!(clean(raw), "Error: bad\nprogress 100%\nlink\n\ndone");
+        assert_eq!(clean("\u{feff}error: x"), "error: x");
     }
 
     #[test]
@@ -1759,6 +1851,24 @@ error: test failed, to rerun pass `--bin demo`"##;
         assert_eq!(kind("cargo.exe check"), Kind::Cargo);
         assert_eq!(kind(r"C:\x\cargo.exe test"), Kind::Tests);
         assert_eq!(kind(r".\node_modules\.bin\eslint.cmd src"), Kind::Lint);
+        // Wrappers are matched by base name too; wrapper flags by their raw text.
+        for c in [".venv/bin/python -m pytest", "/usr/bin/env cargo test", r#""/opt/my dir/python" -m pytest"#] {
+            assert_eq!(kind(c), Kind::Tests, "{c}");
+            assert!(rewritten(c).is_some(), "{c}");
+        }
+        for c in ["npx.cmd eslint src", "npx --registry=https://r.example/x eslint src", "npx --prefix=./a/b eslint src"] {
+            assert_eq!(kind(c), Kind::Lint, "{c}");
+            assert!(rewritten(c).is_some(), "{c}");
+        }
+        assert_eq!(inject_json("/usr/bin/env cargo build").as_deref(), Some("/usr/bin/env cargo build --message-format=json"));
+        assert_eq!(rewritten(r".venv\Scripts\python.exe -m pytest").is_some(), cfg!(windows));
+        if cfg!(windows) {
+            assert_eq!(kind(r".venv\Scripts\python.exe -m pytest"), Kind::Tests);
+        }
+        // `-V` and `--explain` build nothing, so a JSON build would end without a result line and read as killed.
+        for c in ["sudo cargo test", "time cargo test", "./cargo.sh test", "/opt/x/python script.py", "/usr/bin/env export X=1 && cargo test", "cargo clippy -V", "cargo clippy --explain needless_return"] {
+            assert!(rewritten(c).is_none(), "{c}");
+        }
     }
 
     #[test]
@@ -1877,6 +1987,27 @@ error: test failed, to rerun pass `--bin demo`"##;
             ("go test ./...", "go: go.mod file not found in current directory"),
             ("go test ./...", "go: cannot find main module, but found .git"),
             ("vitest", "  ✓ handles 1 error 2ms\nTests  1 failed | 1 passed (2)"),
+            // A JSON build with no result line was killed or cut; a result without a boolean `success` is no success.
+            ("cargo check", ""),
+            ("cargo check", "    Checking demo v0.1.0 (/w)"),
+            ("cargo check", r#"{"reason":"build-finished"}"#),
+            ("cargo check", r#"{"reason":"build-finished","suc"#),
+            ("cargo check", r#"{"reason":"build-finished","success":"true"}"#),
+            ("cargo check", "\u{feff}error: could not find Cargo.toml"),
+            ("pytest -q -k nope", "3 deselected in 0.01s"),
+            ("pytest -k nope", "collected 3 items / 3 deselected / 0 selected\n=== 3 deselected in 0.01s ==="),
+            ("pytest -k nope", "=== 1 deselected, 1 warning in 0.02s ==="),
+            ("pytest -k nope", "1 deselected, 2 warnings in 0.00s"),
+            ("pytest --co -k nope", "no tests collected (5 deselected)"),
+            ("pytest --co -k nope", "=== no tests collected (5 deselected) in 0.01s ==="),
+            ("pytest -q", "no tests ran in 0.00s"),
+            ("pytest", "collected 0 items\n=== no tests ran in 0.00s ==="),
+            ("pytest", "INTERNALERROR> ValueError: boom\n=== no tests ran in 0.01s ==="),
+            ("npx eslint --max-warnings=0 src", "✖ 1 problem (0 errors, 1 warning)\nESLint found too many warnings (maximum: 0)."),
+            ("npx vitest run", "No test files found, exiting with code 1"),
+            ("npx jest", "No tests found, exiting with code 1"),
+            ("pytest -k 'nope -q'", "ERROR: Wrong expression passed to '-k': nope -q: at column 6: unexpected character\n\n=== 1 warning in 0.01s ==="),
+            ("pytest --strict-markers -m x", "ERROR: Unknown marker(s) x\n"),
         ] {
             assert!(filter(cmd, raw).1, "expected fail for `{cmd}` on `{raw}`");
         }
@@ -1889,9 +2020,29 @@ error: test failed, to rerun pass `--bin demo`"##;
             ("pytest", "===== 3 passed in 0.1s =====\nINFO key: not found, using default"),
             ("pytest", "ERROR: this is a log line\n===== 3 passed in 0.1s ====="),
             ("pytest -s", "worker pool: error: retrying\n===== 3 passed in 0.1s ====="),
+            // Builds the hook gives no JSON (`$`) print nothing on success; text `Finished` or a JSON result decides otherwise.
+            ("cargo check -q $X", ""),
+            ("cargo build -q $X", ""),
+            ("cargo clippy -q $X", ""),
+            ("cargo check", "    Checking demo v0.1.0 (/w)\n    Finished dev profile [unoptimized + debuginfo] target(s) in 0.05s"),
+            ("cargo check -q", "{\"reason\":\"compiler-artifact\",\"package_id\":\"demo\"}\n{\"reason\":\"build-finished\",\"success\":true}"),
+            ("pytest -k one", "collected 3 items / 2 deselected / 1 selected\n=== 1 passed, 2 deselected in 0.01s ==="),
+            ("pytest -k x", "1 skipped, 4 deselected in 0.01s"),
+            ("pytest -k x", "4 deselected, 1 xfailed in 0.01s"),
+            ("pytest -k x", "1 passed, 5 deselected, 1 warning in 0.01s"),
+            ("pytest --co -k one", "1/5 tests collected (4 deselected) in 0.01s"),
+            ("pytest -s", "worker: no tests ran yet, retrying\n===== 3 passed in 0.1s ====="),
+            ("pytest -s", "no tests ran on this worker\n===== 1 passed in 0.1s ====="),
+            ("npx vitest run --passWithNoTests", "No test files found, exiting with code 0"),
+            ("npx eslint src", "/r/a.ts\n  9:1  warning  x  no-console\n✖ 1 problem (0 errors, 1 warning)"),
         ] {
             assert!(!filter(cmd, raw).1, "expected pass for `{cmd}` on `{raw}`");
         }
+        // A leading BOM is dropped before judging, also before a cargo JSON line.
+        assert_eq!(filter("cargo build", "\u{feff}error: could not find Cargo.toml"), ("[agyfast-rs FAIL] cargo build\nerror: could not find Cargo.toml".into(), true));
+        let json_first = CARGO_CHECK.split_once('\n').unwrap().1;
+        let out = filter("cargo check", &format!("\u{feff}{json_first}")).0;
+        assert!(out.contains("\nsrc/main.rs:1:5 [unused_imports]") && !out.contains("{\"reason\""), "{out}");
         let long_cmd = format!("cargo check {}", "a".repeat(9000));
         let (out, failed) = filter(&long_cmd, CARGO_CHECK);
         assert!(failed && out.len() <= budget::CAP, "len={}", out.len());

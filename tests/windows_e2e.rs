@@ -297,3 +297,83 @@ fn mcp_stdio_handles_windows_paths_and_hidden_globs() {
     assert!(edit_txt.contains("Applied edits to 1 file") && edit_txt.contains("Verify [PASS"), "{edit_txt}");
     assert_eq!(fs::read_to_string(dir.path().join("edit.txt")).unwrap(), "v2\n");
 }
+
+/// The workspace path as the binary sees it: canonical, without `\\?\`; lengths below are measured on it.
+fn plain(p: &Path) -> String {
+    let s = p.canonicalize().unwrap().to_str().unwrap().to_string();
+    let s = s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s);
+    assert!(s.is_ascii(), "{s}");
+    s
+}
+
+fn edit_ok(dir: &Path, payload: Value, envs: &[(&str, &std::ffi::OsStr)]) -> String {
+    let out = run_with_stdin(&["cli", "edit", "--cwd", dir.to_str().unwrap(), "--stdin"], dir, payload.to_string().as_bytes(), envs);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{text}");
+    text
+}
+
+fn hunk(path: &str, target: &str, replacement: &str) -> Value {
+    json!({"edits": [{"path": path, "hunks": [{"target": target, "replacement": replacement}]}]})
+}
+
+#[test]
+fn edit_creates_and_edits_long_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = plain(dir.path());
+
+    let name = "n".repeat(256 - base.len() - 1);
+    let full = format!(r"{base}\{name}");
+    assert_eq!(full.len(), 256);
+    edit_ok(dir.path(), json!({"edits": [{"path": name, "create": "v1\n"}]}), &[]);
+    edit_ok(dir.path(), hunk(&name, "v1", "v2"), &[]);
+    assert_eq!(fs::read_to_string(&full).unwrap(), "v2\n");
+
+    let deep = format!(r"{}\{}", "d".repeat(200), "f".repeat(270usize.saturating_sub(base.len() + 202).max(1)));
+    let full = format!(r"{base}\{deep}");
+    assert!(full.len() >= 265, "{}", full.len());
+    edit_ok(dir.path(), json!({"edits": [{"path": deep, "create": "v1\n"}]}), &[]);
+    edit_ok(dir.path(), hunk(&deep, "v1", "v2"), &[]);
+    set_readonly(Path::new(&full), true);
+    edit_ok(dir.path(), json!({"edits": [{"path": deep, "create": "v3\n", "overwrite": true}]}), &[]);
+    assert_eq!(fs::read_to_string(&full).unwrap(), "v3\n");
+    assert!(fs::metadata(&full).unwrap().permissions().readonly(), "ReadOnly attribute was lost");
+    set_readonly(Path::new(&full), false);
+
+    // A short name in a 250-character directory: the temp file next to it passes 260.
+    let long_dir = "L".repeat(250 - base.len() - 1);
+    fs::create_dir(dir.path().join(&long_dir)).unwrap();
+    assert_eq!(format!(r"{base}\{long_dir}").len(), 250);
+    let a = format!(r"{long_dir}\a");
+    edit_ok(dir.path(), json!({"edits": [{"path": a, "create": "x\n"}]}), &[]);
+    edit_ok(dir.path(), hunk(&a, "x", "y"), &[]);
+    assert_eq!(fs::read_to_string(dir.path().join(&a)).unwrap(), "y\n");
+}
+
+#[test]
+fn edit_merges_verbatim_spelling_and_ignores_empty_localappdata() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = plain(dir.path());
+    fs::write(dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+    let both = edit_ok(
+        dir.path(),
+        json!({"edits": [
+            {"path": format!(r"{base}\f.txt"), "hunks": [{"target": "one", "replacement": "ONE"}]},
+            {"path": format!(r"\\?\{base}\f.txt"), "hunks": [{"target": "two", "replacement": "TWO"}]}
+        ]}),
+        &[],
+    );
+    assert!(both.contains("Applied edits to 1 file(s)") && both.contains("updated (2 hunks)"), "{both}");
+    assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "ONE\nTWO\n");
+
+    // `/` is not a separator in a verbatim path: this must not be read as a path inside the workspace.
+    let esc = json!({"edits": [{"path": format!(r"\\?\{base}/../esc.txt"), "create": "x"}]});
+    let out = run_with_stdin(&["cli", "edit", "--cwd", dir.path().to_str().unwrap(), "--stdin"], dir.path(), esc.to_string().as_bytes(), &[]);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && text.contains("outside the working directory"), "{text}");
+    assert!(!dir.path().parent().unwrap().join("esc.txt").exists());
+
+    edit_ok(dir.path(), hunk("f.txt", "ONE", "one"), &[("LOCALAPPDATA", std::ffi::OsStr::new(""))]);
+    assert_eq!(fs::read_to_string(dir.path().join("f.txt")).unwrap(), "one\nTWO\n");
+    assert!(!dir.path().join("agyfast-rs-locks").exists());
+}

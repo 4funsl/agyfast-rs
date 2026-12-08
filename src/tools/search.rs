@@ -68,7 +68,8 @@ pub fn run(args: Value) -> Result<String, String> {
         return Err(format!("Error: search takes 1-20 queries, got {}", args.queries.len()));
     }
     let base = cwd::resolve(args.cwd.as_deref())?;
-    let parts: Vec<(String, Body)> = args
+    let single = args.queries.len() == 1;
+    let parts: Vec<(String, Body, usize)> = args
         .queries
         .par_iter()
         .enumerate()
@@ -85,15 +86,17 @@ pub fn run(args: Value) -> Result<String, String> {
             if unreadable > 0 {
                 header.push_str(&format!("\nIncomplete search: {unreadable} unreadable file(s)."));
             }
-            (header, body)
+            // A lone query needs no share: skip the render.
+            let len = if single { 0 } else { header.len() + 1 + body.full_len() };
+            (header, body, len)
         })
         .collect();
-    let lens: Vec<usize> = parts.iter().map(|(h, b)| h.len() + 1 + b.full_len()).collect();
-    let hit_defs: Vec<bool> = args.queries.iter().zip(&parts).filter(|(_, (_, b))| matches!(b, Body::Hits(_))).map(|(q, _)| q.definition).collect();
+    let lens: Vec<usize> = parts.iter().map(|p| p.2).collect();
+    let hit_defs: Vec<bool> = args.queries.iter().zip(&parts).filter(|(_, (_, b, _))| matches!(b, Body::Hits(_))).map(|(q, _)| q.definition).collect();
     let limit = budget::limit(args.max_chars, 500);
     let tip = !hit_defs.iter().all(|d| *d) && limit >= TIP.len() + 1 + 300;
     let out = budget::join_fair_by(&lens, if tip { limit - TIP.len() - 1 } else { limit }, |i, share| {
-        let (h, b) = &parts[i];
+        let (h, b, _) = &parts[i];
         budget::fold(&format!("{h}\n{}", b.fit(share.saturating_sub(h.len() + 1))), share)
     });
     Ok(if tip { format!("{out}\n{TIP}") } else { out })
@@ -109,10 +112,13 @@ enum Body {
 }
 
 impl Body {
-    /// Full size, or an estimate of it (symbol markers are not counted).
+    /// Full size, or an estimate of it (symbol markers are not counted); definition
+    /// queries are rendered once so the batch budget sees their widened size.
     fn full_len(&self) -> usize {
         match self {
             Body::Text(s) => s.len(),
+            // `definition: true` widens lazily; render once so the budget sees its real size.
+            Body::Hits(h) if h.matcher.is_some() => h.fit(budget::CAP).len(),
             Body::List(items, ..) => items.iter().map(|s| s.len() + 1).sum::<usize>() + 64,
             Body::Hits(h) => h.files.iter().map(|f| f.path.len() + 1 + f.lines.iter().map(|l| l.text.len() + 9).sum::<usize>()).sum(),
         }
@@ -159,23 +165,30 @@ fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, Str
         "git" => run_git(&q.pattern, if root.is_file() { root.parent().unwrap_or(base) } else { &root }).map(Body::Text),
         "glob" => {
             let m = path_glob(&q.pattern)?;
-            let hidden = !(q.pattern.starts_with('.') || slashes(&q.pattern).contains("/."));
-            let files: Vec<_> = walk(&root, q, hidden, unreadable)?.into_iter().filter(|f| m(&root, f)).collect();
+            let files: Vec<_> = walk(&root, q, !dotty(&q.pattern), unreadable)?.into_iter().filter(|f| m(&root, f)).collect();
             Ok(list(&files, base, q.max_results.unwrap_or(80)))
         }
         "fuzzy" => {
-            let mut scored: Vec<(i64, String)> = walk(&root, q, true, unreadable)?
+            let mut scored: Vec<(i64, String)> = walk(&root, q, !dotty(&q.pattern), unreadable)?
                 .iter()
                 .map(|f| rel(base, f))
                 .filter_map(|p| Some((fuzzy_score(&q.pattern, &p)?, p)))
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())).then(a.1.cmp(&b.1)));
+            // Dot directories the pattern does not name (`.rs` opens them only to find `.github`) go last.
+            let pat = slashes(&q.pattern).to_lowercase();
+            let stray = |p: &str| p.split('/').any(|s| s.starts_with('.') && !pat.contains(&s.to_lowercase()));
+            scored.sort_by_cached_key(|(sc, p)| (stray(p), std::cmp::Reverse(*sc), p.len(), p.clone()));
             let paths: Vec<_> = scored.into_iter().map(|(_, p)| PathBuf::from(p)).collect();
             Ok(list(&paths, base, q.max_results.unwrap_or(30)))
         }
         "text" | "regex" => search(q, &root, base, unreadable),
         other => Err(format!("unknown query type `{other}` (text, regex, glob, fuzzy, git)")),
     }
+}
+
+/// A path pattern that names a dot file or directory, so hidden entries must be walked.
+fn dotty(p: &str) -> bool {
+    p.starts_with('.') || slashes(p).contains("/.")
 }
 
 /// Windows: `\` -> `/`, so paths and globs use one separator (fuzzy_score, basename lookup).
@@ -239,7 +252,8 @@ fn walk(root: &Path, q: &Query, hidden: bool, unreadable: &mut usize) -> Result<
     let glob = q.glob.as_deref().map(path_glob).transpose()?;
     let types = q.file_type.as_deref().map(file_types).transpose()?;
     let mut files: Vec<PathBuf> = WalkBuilder::new(root)
-        .hidden(hidden)
+        // A glob that names a dot path opens hidden entries for text and regex queries too.
+        .hidden(hidden && !q.glob.as_deref().is_some_and(dotty))
         .require_git(false)
         .filter_entry(|e| {
             e.depth() == 0
@@ -568,7 +582,8 @@ impl Hits {
                     }
                     break;
                 }
-                hi = window(syms, l.n as usize, usize::MAX).1;
+                // A later hit in a nested definition must not cut the outer window short.
+                hi = hi.max(window(syms, l.n as usize, usize::MAX).1);
                 (seen, after) = (seen + 1, 0);
                 // Sorted by start, so the last definition containing the line is the innermost.
                 let sym = syms.iter().rposition(|s| s.0 as u64 <= l.n && l.n <= s.1 as u64);
@@ -580,8 +595,9 @@ impl Hits {
                             Some((cut, _)) => format!(" {}…", &sig[..cut]),
                             None => format!(" {sig}"),
                         };
-                        // Before the context lines that are already inside the definition.
-                        let at = (last_hit..out.len()).find(|&j| out[j].0 >= *a as u64).unwrap_or(out.len());
+                        // Before the context lines that are already inside the definition; an outer
+                        // definition (starting at or before the previous hit) goes directly above this hit.
+                        let at = if out[last_hit - 1].0 < *a as u64 { (last_hit..out.len()).find(|&j| out[j].0 >= *a as u64) } else { None }.unwrap_or(out.len());
                         out.insert(at, (0, format!(" {}{sig}", outline::span(*a, *b))));
                     }
                     cur = sym;
@@ -841,6 +857,16 @@ fn git_args(pattern: &str) -> Result<Vec<String>, String> {
                 || GIT_FORBIDDEN.iter().any(|f| name.starts_with(f) || (name.len() >= 3 && f.starts_with(name))));
         let short_c = a.starts_with("-c");
         let grep_pager = sub == "grep" && a.starts_with('-') && !a.starts_with("--") && a.contains('O');
+        let abbr = |f: &str| a.starts_with("--") && (name.starts_with(f) || (name.len() >= 3 && f.starts_with(name)));
+        if sub == "describe" && (abbr("--dirty") || abbr("--broken")) {
+            return Err("`describe --dirty` and `--broken` inspect submodule worktrees, which can run their filters; use `status --short` instead".into());
+        }
+        if abbr("--submodule") && a.ends_with("=diff") {
+            return Err("`--submodule=diff` runs the submodule's own filters; use `--submodule=log` instead".into());
+        }
+        if abbr("--ignore-submodules") {
+            return Err("`--ignore-submodules` would let submodule filters run; use `status --short` instead".into());
+        }
         if forbidden || short_c || grep_pager {
             return Err(format!("git option `{a}` is not allowed (it can write files, run programs or change config)"));
         }
@@ -855,6 +881,7 @@ fn git_args(pattern: &str) -> Result<Vec<String>, String> {
             if verbose {
                 return Err("verbose status runs textconv; use a `diff` query instead".into());
             }
+            args.push("--ignore-submodules=dirty".into());
         }
         "branch" => check_list_only("branch", rest, &BRANCH)?,
         "tag" => check_list_only("tag", rest, &TAG)?,
@@ -874,11 +901,11 @@ fn git_args(pattern: &str) -> Result<Vec<String>, String> {
             if !rest.first().is_some_and(|a| a == "list" || a == "show") {
                 return Err("only `stash list` and `stash show` are allowed".into());
             }
-            args.extend([rest[0].as_str(), "--no-ext-diff", "--no-textconv"].map(String::from));
+            args.extend([rest[0].as_str(), "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"].map(String::from));
             args.extend(rest[1..].iter().cloned());
             return Ok(args);
         }
-        "diff" | "log" | "show" => args.extend(["--no-ext-diff", "--no-textconv"].map(String::from)),
+        "diff" | "log" | "show" => args.extend(["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"].map(String::from)),
         "blame" => args.push("--no-textconv".into()),
         _ => {}
     }
@@ -955,12 +982,15 @@ mod tests {
             "branch --list", "branch -av", "branch --show-current", "branch --color --list main*",
             "branch --contains HEAD", "tag -l v*", "tag -n", "tag -n5", "tag --column=never", "remote -v",
             "remote get-url origin", "remote show origin", "stash list", "stash list -p", "stash show -p", "diff --text",
+            "describe --tags --always", "describe --all --abbrev=7", "diff --ignore-all-space", "diff --ignore-blank-lines",
+            "diff -w --ignore-space-change", "status --ignored", "grep --ignore-case foo", "blame --ignore-revs-file=x a.rs", "log --dirstat",
+            "diff --submodule=log", "log -p --submodule", "show --submodule=short",
         ] {
             assert!(git_args(ok).is_ok(), "should accept `{ok}`: {:?}", git_args(ok));
         }
-        assert_eq!(git_args("log -1").unwrap(), ["log", "--no-ext-diff", "--no-textconv", "-1"]);
-        assert_eq!(git_args("stash list -p").unwrap(), ["stash", "list", "--no-ext-diff", "--no-textconv", "-p"]);
-        assert_eq!(git_args("stash show -p").unwrap(), ["stash", "show", "--no-ext-diff", "--no-textconv", "-p"]);
+        assert_eq!(git_args("log -1").unwrap(), ["log", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-1"]);
+        assert_eq!(git_args("stash list -p").unwrap(), ["stash", "list", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-p"]);
+        assert_eq!(git_args("stash show -p").unwrap(), ["stash", "show", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-p"]);
         assert_eq!(git_args("remote show origin").unwrap(), ["remote", "show", "-n", "origin"]);
         assert_eq!(git_args("shortlog -sn").unwrap(), ["shortlog", "-sn", "HEAD"]);
     }
@@ -980,6 +1010,13 @@ mod tests {
             "log $(id)", "log `id`", "log \"a\nb\"", "log \"unterminated", "", "git",
         ] {
             assert!(git_args(bad).is_err(), "should reject `{bad}`: {:?}", git_args(bad));
+        }
+        for bad in ["diff --submodule=diff", "show --submod=diff", "log -p --submodule=diff"] {
+            assert!(git_args(bad).is_err_and(|e| e.contains("--submodule=log")), "should refuse `{bad}`: {:?}", git_args(bad));
+        }
+        assert_eq!(git_args("status --short").unwrap(), ["status", "--ignore-submodules=dirty", "--short"]);
+        for bad in ["describe --dirty", "describe --broken", "describe --dirt", "describe --dirty=-mod", "status --ignore-submodules", "diff --ignore-sub=none"] {
+            assert!(git_args(bad).is_err_and(|e| e.contains("status --short")), "should refuse `{bad}`: {:?}", git_args(bad));
         }
     }
 
@@ -1146,6 +1183,49 @@ mod tests {
         assert!(run_tip(json!([{"type": "text", "pattern": "hit"}, {"type": "text", "pattern": "hit", "definition": true}])));
         assert!(!run_tip(json!([{"type": "text", "pattern": "hit", "definition": true}])));
         assert!(!run_tip(json!([{"type": "glob", "pattern": "*.rs"}])));
+        if !cfg!(feature = "lang-rust") {
+            return;
+        }
+        // A hit in the impl body, then one in a nested fn: the impl is shown to its closing line.
+        let src = "impl S {\n    // hit here\n    fn m1(&self) {\n        let a = 1;\n        hit(a);\n        let b = 2;\n    }\n    fn m2(&self) {\n        other();\n    }\n    fn m3(&self) {\n        other();\n    }\n    // tail\n    const X: u8 = 1;\n}\n";
+        fs::write(dir.path().join("b.rs"), src).unwrap();
+        let out = call(dir.path(), json!([{"type": "text", "pattern": "hit", "path": "b.rs", "definition": true}]));
+        assert!(out.contains(" 5:         hit(a);") && out.contains(" 14-     // tail\n 15-     const X: u8 = 1;\n 16- }"), "{out}");
+    }
+
+    #[test]
+    fn outer_definition_marker_goes_above_its_hit() {
+        if !cfg!(feature = "lang-rust") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = "impl S {\n    const A: u8 = 1;\n    fn m1(&self) {\n        let a = 1;\n        hit(a);\n        let b = 2;\n        let c = 3;\n    }\n    fn m2(&self) {\n        other();\n    }\n    const B: u8 = 2;\n    // end\n    const C: u8 = 3;\n}\n";
+        fs::write(dir.path().join("a.rs"), src).unwrap();
+        for q in [json!({"type": "regex", "pattern": "hit\\(a\\)|// end", "definition": true}), json!({"type": "regex", "pattern": "hit\\(a\\)|// end", "contextLines": 3})] {
+            let out = call(dir.path(), json!([q]));
+            assert!(out.contains("\n L1-15 impl S\n 13:     // end"), "{out}");
+            assert!(out.contains(" 5:         hit(a);\n 6-"), "{out}");
+            assert_eq!(out.matches(" L1-15 impl S").count(), 1, "{out}");
+        }
+    }
+
+    #[test]
+    fn definition_queries_get_their_share_of_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queries = Vec::new();
+        for i in 0..9 {
+            // Marker lines longer than the definition's own hit, so it is estimated smallest and sorted first.
+            fs::write(dir.path().join(format!("m{i}.rs")), format!("fn m{i}() {{\n    marker{i}(); // {}\n}}\n", "z".repeat(100))).unwrap();
+            queries.push(json!({"type": "text", "pattern": format!("marker{i}")}));
+        }
+        let body: String = (2..=39).map(|i| format!("    let v{i:02} = \"{}\";\n", "y".repeat(28))).collect();
+        fs::write(dir.path().join("big.rs"), format!("fn target() {{\n    unique_needle();\n{body}}}\n")).unwrap(); // 41 lines
+        queries.push(json!({"type": "text", "pattern": "unique_needle", "definition": true}));
+        let out = run(json!({"cwd": dir.path(), "queries": queries})).unwrap();
+        assert!(out.len() <= budget::CAP && !out.contains("truncated"), "{out}");
+        if cfg!(feature = "lang-rust") {
+            assert!(out.contains(" 20-     let v19 = ") && out.contains(" 41- }"), "{out}");
+        }
     }
 
     #[test]
@@ -1257,6 +1337,40 @@ mod tests {
         if !readable {
             assert_eq!(out, "## Query 1 [text] needle\nIncomplete search: 1 unreadable file(s).\n(no matches)");
         }
+    }
+
+    #[test]
+    fn dot_paths_are_searched_only_when_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for d in [".github/workflows", ".hidden", ".git", "src"] {
+            fs::create_dir_all(p.join(d)).unwrap();
+        }
+        fs::write(p.join(".gitignore"), ".env.local\n").unwrap();
+        fs::write(p.join(".github/workflows/ci.yml"), "run: cargo test\n").unwrap();
+        fs::write(p.join(".env.local"), "KEY=local\n").unwrap();
+        fs::write(p.join(".env.example"), "KEY=example\n").unwrap();
+        fs::write(p.join(".hidden/x.rs"), "x.unwrap();\n").unwrap();
+        fs::write(p.join(".git/config"), "[core]\n").unwrap();
+        fs::write(p.join("src/main.rs"), "x.unwrap();\n").unwrap();
+        let out = call(p, json!([
+            {"type": "text", "pattern": "cargo", "glob": ".github/**/*.yml"},
+            {"type": "regex", "pattern": "car+go", "glob": ".github/**/*.yml"},
+            {"type": "text", "pattern": "KEY", "glob": ".env*"},
+            {"type": "fuzzy", "pattern": ".github"},
+            {"type": "text", "pattern": ".unwrap"},
+            {"type": "glob", "pattern": ".git*"},
+            {"type": "fuzzy", "pattern": ".rs"},
+        ]));
+        let s: Vec<&str> = out.split("\n\n").collect();
+        assert!(s[0].contains(".github/workflows/ci.yml\n 1: run: cargo test"), "{out}");
+        assert!(s[1].contains(".github/workflows/ci.yml\n 1: run: cargo test"), "{out}");
+        assert!(s[2].contains(".env.example") && !s[2].contains(".env.local"), "{out}");
+        assert!(s[3].contains(".github/workflows/ci.yml"), "{out}");
+        assert!(s[4].contains("src/main.rs") && !s[4].contains(".hidden"), "{out}");
+        assert!(!s[5].contains(".git/"), "{out}");
+        // `.rs` opens dot directories, but the project's own file still comes first.
+        assert!(s[6].find("src/main.rs").unwrap() < s[6].find(".hidden/x.rs").unwrap(), "{out}");
     }
 
     #[test]

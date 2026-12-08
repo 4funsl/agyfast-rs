@@ -1,5 +1,9 @@
 //! Cross-process advisory file locks for parallel `/swarm` edits.
-//! Lock files live in the system temp dir so `git status` stays clean.
+//! Lock files live in a per-user directory (`/tmp/agyfast-rs-locks-<uid>`, `%LOCALAPPDATA%\agyfast-rs-locks`)
+//! so `git status` stays clean.
+//! shortcut: 0-byte lock files are never deleted. Unlinking is unsafe: flock locks the inode, not the path, so a
+//! process reopening the path would lock a new inode while the old holder still runs; on Windows LockFileEx plus
+//! DeleteFileW gives DELETE_PENDING or the same double holder. Upgrade if the directory ever grows too large.
 
 use crate::core::cwd::key;
 use std::fs::File;
@@ -27,7 +31,8 @@ fn lock_dir() -> io::Result<std::path::PathBuf> {
 #[cfg(not(unix))]
 fn lock_dir() -> io::Result<std::path::PathBuf> {
     // Per-user and independent of TEMP/TMP: processes with different temp dirs must lock the same file.
-    let dir = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("agyfast-rs-locks");
+    // An empty or relative LOCALAPPDATA would put the locks under the process cwd, unshared between processes.
+    let dir = std::env::var_os("LOCALAPPDATA").filter(|v| Path::new(v).is_absolute()).map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("agyfast-rs-locks");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -36,7 +41,8 @@ fn lock_dir() -> io::Result<std::path::PathBuf> {
 /// `path` must already be canonical (`cwd::canonical`). The lock is released when
 /// the returned handle is dropped (or the process dies).
 pub fn acquire(path: &Path) -> io::Result<File> {
-    // FNV-1a: stable across builds, unlike std's hasher; a collision only over-locks.
+    // FNV-1a: stable across builds, unlike std's hasher. Across batches a collision over-locks;
+    // within one batch it self-deadlocks (two handles, the second blocks), odds about 1e-16.
     let hash = key(path)
         .as_encoded_bytes()
         .iter()

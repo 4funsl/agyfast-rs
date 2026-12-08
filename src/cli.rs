@@ -17,8 +17,8 @@ const HELP: &str = r#"agyfast-rs cli <tool> [--cwd DIR] [--max-chars N] [--json 
            A completed check report exits 0 even when a child fails. Failed checks report their own status.
   filter   "CMD"   compress CMD's output read from stdin (runs nothing); first line [agyfast-rs PASS|FAIL],
                    exit 1 when the output shows failure (used by `agyfast-rs hook pre-bash`)
-  snapshot
-  worker-brief   print the /swarm worker brief with this binary's path filled in; set --cwd <WORKSPACE> before pasting
+  snapshot [--cwd DIR]
+  worker-brief   takes no arguments; prints the /swarm worker brief with this binary's path filled in; replace <WORKSPACE> in it by hand before pasting
 --json / --stdin take the tool's full MCP argument object; flags given after them override it."#;
 
 /// The `/swarm` worker brief; `<AGY>` becomes the running binary's quoted path (a call expression on Windows).
@@ -190,7 +190,15 @@ pub fn run(args: &[String]) -> i32 {
         Some("edit") => "apply_edits",
         Some("check") => "run_checks",
         Some("snapshot") => {
-            return match core::cwd::resolve(args.iter().skip_while(|a| *a != "--cwd").nth(1).map(String::as_str)) {
+            let cwd = match &args[1..] {
+                [] => None,
+                [flag, dir] if flag == "--cwd" => Some(dir.as_str()),
+                _ => {
+                    eprintln!("{HELP}");
+                    return 2;
+                }
+            };
+            return match core::cwd::resolve(cwd) {
                 Ok(dir) => {
                     println!("{}", tools::snapshot::snapshot(&dir));
                     0
@@ -218,6 +226,10 @@ pub fn run(args: &[String]) -> i32 {
             return i32::from(failed);
         }
         Some("worker-brief") => {
+            let [_] = args else {
+                eprintln!("{HELP}");
+                return 2;
+            };
             return match worker_brief() {
                 Ok(brief) => {
                     println!("{brief}");
@@ -299,6 +311,13 @@ mod tests {
         assert!(exe.is_absolute() && brief.contains(&format!("{} cli check --cwd <WORKSPACE>", invoke(&exe.display().to_string(), cfg!(windows)))), "{brief}");
         assert!(!brief.contains("<AGY>") && brief.contains("--definition"));
         assert!(!brief.contains("CARGO_TARGET_DIR=") && brief.contains("--compact \"cargo test <module>::tests::<test_name>\""));
+    }
+
+    #[test]
+    fn snapshot_and_worker_brief_reject_stray_arguments() {
+        for a in [&["snapshot", "--cwd"][..], &["snapshot", "--bogus"], &["snapshot", "--bogus", "--cwd", "/tmp"], &["snapshot", "--cwd", "/tmp", "extra"], &["snapshot", "a", "b"], &["snapshot", "--cwd", "/tmp", "--cwd", "/"], &["worker-brief", "--cwd", "/tmp"]] {
+            assert_eq!(run(&args(a)), 2, "{a:?}");
+        }
     }
 
     #[test]

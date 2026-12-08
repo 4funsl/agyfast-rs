@@ -4,12 +4,12 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-/// `\\?\D:\x` -> `D:\x` when it is a plain drive path under MAX_PATH (not `\\?\UNC\`), else `None`.
+/// `\\?\D:\x` -> `D:\x` when it is a plain drive path (not `\\?\UNC\`), else `None`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn strip_verbatim(s: &str) -> Option<&str> {
     let rest = s.strip_prefix(r"\\?\")?;
     let b = rest.as_bytes();
-    (s.len() < 260 && b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !rest.contains('/')).then_some(rest)
 }
 
 /// Windows `canonicalize()` returns verbatim paths that cmd.exe rejects as a cwd; undo that. Identity elsewhere.
@@ -21,11 +21,31 @@ pub fn simplify(p: PathBuf) -> PathBuf {
     p
 }
 
+/// `\\?\`-prefixed form of a drive path of 248+ bytes, for the Win32 calls tempfile makes (no long-path manifest).
+/// 248: the temp file `dir\.tmpXXXXXX` is 11 bytes longer than its directory, so shorter targets stay under 260.
+/// shortcut: a long new file name ending in "." or " " is created literally (verbatim paths skip Win32 trimming); upgrade if that bites
+#[cfg(windows)]
+pub fn long(p: &Path) -> std::borrow::Cow<'_, Path> {
+    let disk = matches!(p.components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), std::path::Prefix::Disk(_)));
+    if !disk || p.as_os_str().len() < 248 {
+        return p.into();
+    }
+    let mut s = OsString::from(r"\\?\");
+    s.push(p);
+    PathBuf::from(s).into()
+}
+
 /// Canonical path of a file that may not exist yet; resolves existing prefixes
 /// (following symlinks) and normalizes any remaining tail lexically.
 pub fn canonical(path: &Path) -> PathBuf {
     if let Ok(p) = path.canonicalize() {
         return simplify(p);
+    }
+    // `/` is a literal in a verbatim path; rebuilding it under a plain prefix would make `x/../y` a separator walk.
+    // Kept verbatim, its prefix never matches the plain cwd, so the write guard refuses it.
+    #[cfg(windows)]
+    if path.to_str().is_some_and(|s| s.starts_with(r"\\?\") && s.contains('/')) {
+        return path.to_path_buf();
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -33,7 +53,6 @@ pub fn canonical(path: &Path) -> PathBuf {
         std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
     };
     let mut cur = PathBuf::new();
-    let mut resolving = true;
     for c in abs.components() {
         match c {
             Component::Prefix(p) => cur.push(p.as_os_str()),
@@ -44,11 +63,9 @@ pub fn canonical(path: &Path) -> PathBuf {
             }
             Component::Normal(s) => {
                 cur.push(s);
-                if resolving {
-                    match cur.canonicalize() {
-                        Ok(p) => cur = simplify(p),
-                        Err(_) => resolving = false,
-                    }
+                // a later `..` can pop a missing component and expose a symlink
+                if let Ok(p) = cur.canonicalize() {
+                    cur = simplify(p);
                 }
             }
         }
@@ -124,8 +141,9 @@ mod tests {
     fn strips_only_plain_drive_verbatim_paths() {
         assert_eq!(strip_verbatim(r"\\?\D:\work\x"), Some(r"D:\work\x"));
         assert_eq!(strip_verbatim(r"\\?\UNC\srv\share"), None);
+        assert_eq!(strip_verbatim(r"\\?\D:\work/../out"), None);
         assert_eq!(strip_verbatim(r"D:\work"), None);
-        assert_eq!(strip_verbatim(&format!(r"\\?\D:\{}", "a".repeat(260))), None);
+        assert!(strip_verbatim(&format!(r"\\?\D:\{}", "a".repeat(260))).is_some());
         assert_eq!(key(Path::new("/a/B")), OsString::from(if cfg!(windows) { "/a/b" } else { "/a/B" }));
     }
 
@@ -147,6 +165,10 @@ mod tests {
                 canonical(&dir.path().join("link/a/b/c.txt")),
                 simplify(real.canonicalize().unwrap()).join("a/b/c.txt")
             );
+            std::fs::write(real.join("e.txt"), "").unwrap();
+            for name in ["new.txt", "e.txt"] {
+                assert_eq!(canonical(&dir.path().join("missing/../link").join(name)), canonical(&real.join(name)));
+            }
         }
     }
 }
