@@ -11,7 +11,7 @@ use std::io;
 use std::path::Path;
 
 #[cfg(unix)]
-fn lock_dir() -> io::Result<std::path::PathBuf> {
+pub(crate) fn lock_dir() -> io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -29,7 +29,7 @@ fn lock_dir() -> io::Result<std::path::PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn lock_dir() -> io::Result<std::path::PathBuf> {
+pub(crate) fn lock_dir() -> io::Result<std::path::PathBuf> {
     // Per-user and independent of TEMP/TMP: processes with different temp dirs must lock the same file.
     // An empty or relative LOCALAPPDATA would put the locks under the process cwd, unshared between processes.
     let dir = std::env::var_os("LOCALAPPDATA").filter(|v| Path::new(v).is_absolute()).map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("agyfast-rs-locks");

@@ -111,6 +111,10 @@ In Antigravity they appear as `mcp_agyfast-rs_code_search` and so on. Releases u
 A `SessionStart` hook also gives the agent a short snapshot of the workspace (git state, layout),
 so it does not spend its first turns on `ls` and `git status`.
 
+The same hook tells you when a newer release exists: once a day it asks GitHub in the background
+(`curl`, nothing but the request for the latest release page is sent) and the next session shows one
+line. It never downloads or installs anything. Set `AGYFAST_NO_UPDATE_CHECK=1` to switch it off.
+
 From a shell or a swarm worker the same tools are `agyfast-rs cli search | outline | slices | edit |
 check` — see `agyfast-rs cli --help`.
 

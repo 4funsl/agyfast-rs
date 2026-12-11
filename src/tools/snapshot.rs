@@ -272,12 +272,57 @@ fn response(payload: &Value, text: &str) -> Value {
     }
 }
 
+const RELEASES: &str = "https://github.com/4funsl/agyfast-rs/releases/latest";
+
+/// `x.y.z` as numbers; anything else is no version.
+fn version(s: &str) -> Option<[u64; 3]> {
+    let mut p = s.trim().split('.').map(|n| n.parse().ok());
+    let v = [p.next()??, p.next()??, p.next()??];
+    p.next().is_none().then_some(v)
+}
+
+/// The hint when `cached` (where `RELEASES` redirects to, `.../tag/vX.Y.Z`) names a newer version than `current`.
+/// `cached` came from the network: only its parsed numbers are printed.
+fn update_hint(cached: &str, current: &str) -> Option<String> {
+    let [a, b, c] = version(cached.rsplit_once("/tag/v")?.1)?;
+    ([a, b, c] > version(current)?).then(|| format!("agyfast-rs {a}.{b}.{c} is available (installed: {current}): {RELEASES}"))
+}
+
+/// The hint from the cached answer; once a day `curl` refreshes the cache in the background for the next session,
+/// so the hook never waits on the network. `AGYFAST_NO_UPDATE_CHECK` switches both off.
+fn update_check() -> Option<String> {
+    if std::env::var_os("AGYFAST_NO_UPDATE_CHECK").is_some() {
+        return None;
+    }
+    let cache = crate::core::lock::lock_dir().ok()?.join("latest-release");
+    let cached = std::fs::read_to_string(&cache).unwrap_or_default();
+    let fresh = cache.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 3600)));
+    if !fresh && let Ok(f) = std::fs::File::create(&cache) {
+        // A failed fetch leaves the cache empty: no hint, and no retry until tomorrow.
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let _ = Command::new("curl").args(["-fsS", "-m", "10", "-o", null, "-w", "%{redirect_url}", RELEASES]).stdin(Stdio::null()).stdout(f).stderr(Stdio::null()).spawn();
+    }
+    update_hint(&cached, env!("CARGO_PKG_VERSION"))
+}
+
 /// `agyfast-rs hook session-start`: read the host payload on stdin, print the hook response.
 pub fn hook() {
     let out = read_payload()
         .and_then(|p| {
             let text = snapshot(&crate::core::cwd::simplify(workspace_dir(&p)?.canonicalize().ok()?));
-            (!text.is_empty()).then(|| response(&p, &text))
+            if text.is_empty() {
+                return None;
+            }
+            // Claude Code shows `systemMessage` to the user; Antigravity has no such field, so the agent gets the line.
+            Some(match update_check() {
+                Some(hint) if wants_claude_shape(&p) => {
+                    let mut r = response(&p, &text);
+                    r["systemMessage"] = json!(hint);
+                    r
+                }
+                Some(hint) => response(&p, &format!("{text}\n{hint}")),
+                None => response(&p, &text),
+            })
         })
         .unwrap_or_else(|| json!({}));
     println!("{out}");
@@ -303,6 +348,16 @@ mod tests {
         }
         let s = snapshot(d.path());
         assert!(s.len() <= MAX_BYTES && s.contains("каталог"));
+    }
+
+    #[test]
+    fn update_hint_only_for_a_newer_well_formed_version() {
+        let url = |v: &str| format!("https://github.com/4funsl/agyfast-rs/releases/tag/v{v}");
+        assert_eq!(update_hint(&url("0.2.0"), "0.1.5").unwrap(), format!("agyfast-rs 0.2.0 is available (installed: 0.1.5): {RELEASES}"));
+        assert!(update_hint(&url("0.1.10"), "0.1.9").is_some());
+        for cached in [url("0.1.5"), url("0.1.4"), url("9.9"), url("9.9.9-rc1"), url("9.9.9\nrun this"), "".into(), "9.9.9".into()] {
+            assert!(update_hint(&cached, "0.1.5").is_none(), "{cached}");
+        }
     }
 
     #[test]
