@@ -43,10 +43,10 @@ pub fn run(args: Value) -> Result<String, String> {
             None => jobs.push((p.clone(), Vec::new())),
         }
     }
-    // (section, outline to fall back to when the section is a small file's whole text)
-    let mut parts: Vec<(String, Option<String>)> = jobs
+    // (section, outline to fall back to when the section is a small file's whole text, section is an outline once that is None)
+    let mut parts: Vec<(String, Option<String>, bool)> = jobs
         .par_iter()
-        .map(|(p, names)| if names.is_empty() { small_or_outline(&dir.join(p), p) } else { (definitions(&dir.join(p), p, names), None) })
+        .map(|(p, names)| if names.is_empty() { let (s, o) = small_or_outline(&dir.join(p), p); (s, o, true) } else { (definitions(&dir.join(p), p, names), None, false) })
         .collect();
     let max = budget::limit(args.max_chars, 1000);
     // Whole files are only useful unfolded: while the batch is over budget, the largest goes back to its outline.
@@ -55,8 +55,78 @@ pub fn run(args: Value) -> Result<String, String> {
     {
         big.0 = big.1.take().unwrap_or_default();
     }
-    let parts: Vec<String> = parts.into_iter().map(|p| p.0).collect();
-    Ok(budget::join_fair(&parts, max))
+    let n = parts.len();
+    if parts.iter().map(|p| p.0.len() + 2).sum::<usize>() <= max {
+        return Ok(budget::join_fair(&parts.into_iter().map(|p| p.0).collect::<Vec<_>>(), max));
+    }
+    let footer = |cut: usize| format!("[truncated: {cut}/{n} files omitted symbols; request fewer files or use file#Name]");
+    let reserve = if n > 1 { footer(n).len() + 2 } else { 0 };
+    let lens: Vec<usize> = parts.iter().map(|p| p.0.len()).collect();
+    let mut cut = 0;
+    let mut texts = budget::fair_by(&lens, max.saturating_sub(2 * (n - 1) + reserve), |i, share| match &parts[i] {
+        (s, None, true) => {
+            let (t, c) = pack(s, share);
+            cut += c as usize;
+            t
+        }
+        (s, ..) => budget::fold(s, share),
+    });
+    if n > 1 && cut > 0 {
+        texts.push(footer(cut));
+    }
+    Ok(budget::join_fair(&texts, max))
+}
+
+/// An outline section cut to `max` bytes at whole symbol lines, top-level symbols first, printed in source
+/// order and followed by a line naming what was left out; `true` when anything was.
+fn pack(section: &str, max: usize) -> (String, bool) {
+    if section.len() <= max {
+        return (section.to_string(), false);
+    }
+    let mut lines = section.lines();
+    let head = lines.next().unwrap_or("");
+    let rows: Vec<_> = lines
+        .map(|l| {
+            let t = l.trim_start();
+            let range = t.strip_prefix('L').and_then(|s| s.split(' ').next()).and_then(|s| {
+                let (a, b) = s.split_once('-').unwrap_or((s, s));
+                Some((a.parse().ok()?, b.parse().ok()?))
+            });
+            ((l.len() - t.len()) / 2, range, l)
+        })
+        .collect();
+    let note = |n: usize, a: usize, b: usize| format!("... (+{n} more symbols in L{a}-L{b})");
+    let last = rows.iter().filter_map(|r| r.1).map(|r| r.1).max().unwrap_or(0);
+    let mut used = head.len() + 1 + note(rows.len(), last, last).len();
+    if used > max {
+        return (budget::fold(section, max), true);
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&i| rows[i].0);
+    let mut keep = vec![false; rows.len()];
+    for i in order {
+        if used + rows[i].2.len() + 1 > max {
+            break;
+        }
+        used += rows[i].2.len() + 1;
+        keep[i] = true;
+    }
+    let mut out = head.to_string();
+    let (mut left, mut a, mut b) = (0, usize::MAX, 0);
+    for (r, k) in rows.iter().zip(&keep) {
+        if *k {
+            out.push('\n');
+            out.push_str(r.2);
+        } else {
+            left += 1;
+            if let Some((s, e)) = r.1 {
+                (a, b) = (a.min(s), b.max(e));
+            }
+        }
+    }
+    out.push('\n');
+    out.push_str(&note(left, a.min(b), b));
+    (out, true)
 }
 
 /// A file of at most `SMALL_LINES` lines and `SMALL_BYTES` bytes as its numbered text (reading it is
@@ -99,8 +169,7 @@ pub fn outline_file(path: &Path, shown: &str) -> String {
 }
 
 fn outline_text(path: &Path, shown: &str, src: &str) -> String {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let rows = outline_source(&ext, src);
+    let rows = outline_source(path, src);
     let body = if rows.is_empty() { "(no symbols detected)".to_string() } else { rows.join("\n") };
     format!("## {shown} ({} lines)\n{body}", src.lines().count())
 }
@@ -110,46 +179,46 @@ fn outline_text(path: &Path, shown: &str, src: &str) -> String {
 fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let Ok(src) = read_text(path) else { return outline_file(path, shown) };
-    let Some((lang, query)) = spec(&ext) else {
+    let lines: Vec<&str> = src.lines().collect();
+    // Per name, the (first, last) lines of every definition it matches.
+    let hits: Vec<Vec<(usize, usize)>> = if let Some((lang, query)) = spec(&ext) {
+        let Some(entries) = tree_entries(lang, query, &src) else {
+            return format!("Could not parse {shown}; outline follows:\n{}", outline_text(path, shown, &src));
+        };
+        names.iter().map(|name| tree_find(&entries, name)).collect()
+    } else if let Some(scan) = scanner(path) {
+        let syms = scan(&lines);
+        names
+            .iter()
+            .map(|name| {
+                let last = name.rsplit([':', '.']).next().unwrap_or(name);
+                let hit = |s: &&Sym| s.name == *name || s.name.rsplit('.').next() == Some(last) || s.name.split_whitespace().any(|w| w == name);
+                let found: Vec<&Sym> = syms.iter().filter(hit).collect();
+                // `ALTER TABLE t` is returned only when no statement defines `t`.
+                let defined = found.iter().any(|s| !s.label.starts_with("alter "));
+                found.into_iter().filter(|s| !defined || !s.label.starts_with("alter ")).map(|s| (s.start, s.end)).collect()
+            })
+            .collect()
+    } else {
         return format!("No grammar for `.{ext}` files, so names can't be looked up; outline follows:\n{}", outline_text(path, shown, &src));
     };
-    let Some(entries) = tree_entries(lang, query, &src) else {
-        return format!("Could not parse {shown}; outline follows:\n{}", outline_text(path, shown, &src));
-    };
-    let lines: Vec<&str> = src.lines().collect();
     let mut ranges = Vec::new();
     let mut missing = Vec::new();
-    for name in names {
-        let segs: Vec<&str> = name.split("::").flat_map(|s| s.split('.')).collect();
-        let (last, outer) = segs.split_last().unwrap_or((&"", &[]));
-        let mut found = false;
-        for (i, e) in entries.iter().enumerate().filter(|(_, e)| e.name == *last && e.collapse != Some(false)) {
-            // Enclosing items, innermost first; `outer` must appear among them in order.
-            let mut anc: Vec<&Entry> = entries.iter().enumerate().filter(|&(j, a)| j != i && a.collapse.is_none() && a.start <= e.start && a.end >= e.end).map(|(_, a)| a).collect();
-            anc.sort_by_key(|a| (std::cmp::Reverse(a.start), a.end));
-            let mut want = outer.iter().rev().peekable();
-            for a in anc {
-                if want.peek().is_some_and(|w| **w == a.name) {
-                    want.next();
-                }
-            }
-            if want.peek().is_some() {
-                continue;
-            }
-            let mut s = e.lines.0;
+    for (name, found) in names.iter().zip(hits) {
+        if found.is_empty() {
+            missing.push(format!("`{name}`"));
+        }
+        for (first, end) in found {
+            let mut s = first;
             // `/*` and `*` climb over block doc comments (` * text`, ` */`).
             while s > 1 && ["#", "//", "@", "/*", "*"].iter().any(|p| lines[s - 2].trim_start().starts_with(p)) {
                 s -= 1;
             }
             // A run that starts at `*` never reached its `/*`: those lines are not a comment.
-            while s < e.lines.0 && lines[s - 1].trim_start().starts_with('*') {
+            while s < first && lines[s - 1].trim_start().starts_with('*') {
                 s += 1;
             }
-            ranges.push(Ok((s as i64, e.lines.1 as i64)));
-            found = true;
-        }
-        if !found {
-            missing.push(format!("`{name}`"));
+            ranges.push(Ok((s as i64, end as i64)));
         }
     }
     let note = || format!("No definition named {} in {shown}; outline follows:\n{}", missing.join(", "), outline_text(path, shown, &src));
@@ -160,13 +229,42 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
     }
 }
 
-fn outline_source(ext: &str, src: &str) -> Vec<String> {
-    if let Some((lang, query)) = spec(ext)
+/// Line ranges of the definitions `name` (`Outer::inner` or `Outer.inner` for nesting) matches.
+fn tree_find(entries: &[Entry], name: &str) -> Vec<(usize, usize)> {
+    let segs: Vec<&str> = name.split("::").flat_map(|s| s.split('.')).collect();
+    let (last, outer) = segs.split_last().unwrap_or((&"", &[]));
+    let mut found = Vec::new();
+    for (i, e) in entries.iter().enumerate().filter(|(_, e)| e.name == *last && e.collapse != Some(false)) {
+        // Enclosing items, innermost first; `outer` must appear among them in order.
+        let mut anc: Vec<&Entry> = entries.iter().enumerate().filter(|&(j, a)| j != i && a.collapse.is_none() && a.start <= e.start && a.end >= e.end).map(|(_, a)| a).collect();
+        anc.sort_by_key(|a| (std::cmp::Reverse(a.start), a.end));
+        let mut want = outer.iter().rev().peekable();
+        for a in anc {
+            if want.peek().is_some_and(|w| **w == a.name) {
+                want.next();
+            }
+        }
+        if want.peek().is_none() {
+            found.push(e.lines);
+        }
+    }
+    found
+}
+
+fn outline_source(path: &Path, src: &str) -> Vec<String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if let Some((lang, query)) = spec(&ext)
         && let Some(rows) = tree_outline(lang, query, src)
     {
         return rows;
     }
-    if matches!(ext, "md" | "markdown" | "mdx") { markdown_outline(src) } else { scan_outline(src) }
+    if matches!(ext.as_str(), "md" | "markdown" | "mdx") {
+        return markdown_outline(src);
+    }
+    match scanner(path) {
+        Some(scan) => scan(&src.lines().collect::<Vec<_>>()).iter().map(|s| format!("{}{} {}", "  ".repeat(s.depth), span(s.start, s.end), s.label)).collect(),
+        None => scan_outline(src),
+    }
 }
 
 /// The `LangSpec` table: grammar plus compiled query, cached per language.
@@ -242,7 +340,7 @@ fn tree_outline(lang: &tree_sitter::Language, query: &tree_sitter::Query, src: &
 }
 
 /// Definitions as (first line, last line, one-line signature), sorted by start,
-/// for files a grammar supports; empty for other files or on any failure.
+/// for files a grammar or a line scanner supports; empty for other files or on any failure.
 pub fn symbols(path: &Path) -> Vec<(usize, usize, String)> {
     let Ok(src) = read_text(path) else { return Vec::new() };
     symbols_in(path, &src)
@@ -250,7 +348,9 @@ pub fn symbols(path: &Path) -> Vec<(usize, usize, String)> {
 
 pub(crate) fn symbols_in(path: &Path, src: &str) -> Vec<(usize, usize, String)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let Some((lang, query)) = spec(&ext) else { return Vec::new() };
+    let Some((lang, query)) = spec(&ext) else {
+        return scanner(path).map(|scan| scan(&src.lines().collect::<Vec<_>>()).into_iter().map(|s| (s.start, s.end, s.label)).collect()).unwrap_or_default();
+    };
     let entries = tree_entries(lang, query, src).unwrap_or_default();
     entries.into_iter().filter(|e| e.collapse.is_none()).map(|e| (e.lines.0, e.lines.1, e.text)).collect()
 }
@@ -376,6 +476,470 @@ fn markdown_outline(src: &str) -> Vec<String> {
     }).collect()
 }
 
+/// A line-scanner symbol: 1-based inclusive lines, nesting depth, `kind name` label, name for `file#Name`.
+struct Sym {
+    start: usize,
+    end: usize,
+    depth: usize,
+    label: String,
+    name: String,
+}
+
+fn sym(start: usize, end: usize, depth: usize, kind: &str, name: &str) -> Sym {
+    let label = one_line(&[kind, name].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+    Sym { start, end, depth, label, name: name.to_string() }
+}
+
+type Scanner = fn(&[&str]) -> Vec<Sym>;
+
+/// The line scanner for a file type without a grammar, chosen by file name or extension.
+fn scanner(path: &Path) -> Option<Scanner> {
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if base == "dockerfile" || base.starts_with("dockerfile.") || base == "containerfile" || ext == "dockerfile" {
+        return Some(docker_syms);
+    }
+    if base == "makefile" || base == "gnumakefile" || ext == "mk" {
+        return Some(make_syms);
+    }
+    Some(match ext.as_str() {
+        "sql" => sql_syms,
+        "proto" => proto_syms,
+        "graphql" | "gql" | "graphqls" => graphql_syms,
+        "tf" | "tfvars" | "hcl" => hcl_syms,
+        "css" | "scss" | "less" => css_syms,
+        "sh" | "bash" | "zsh" => shell_syms,
+        _ => return None,
+    })
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `s` after the case-insensitive keyword `w` and the spaces behind it.
+fn kw<'a>(s: &'a str, w: &str) -> Option<&'a str> {
+    let s = s.trim_start();
+    let rest = s.get(w.len()..)?;
+    (s[..w.len()].eq_ignore_ascii_case(w) && !rest.starts_with(|c: char| is_ident(c) || c == '$')).then(|| rest.trim_start())
+}
+
+/// The leading run of characters accepted by `ok`.
+fn word(s: &str, ok: impl Fn(char) -> bool) -> &str {
+    &s[..s.find(|c: char| !ok(c)).unwrap_or(s.len())]
+}
+
+/// Statements split at `;` outside comments, quotes and `$tag$` bodies; `CREATE …` and `ALTER TABLE` are symbols.
+fn sql_syms(lines: &[&str]) -> Vec<Sym> {
+    let mut out = Vec::new();
+    let (mut head, mut start, mut last) = (String::new(), None, 0);
+    let (mut block, mut quote, mut dollar, mut parens) = (false, None, None::<Vec<char>>, 0usize);
+    let mut finish = |head: &mut String, start: Option<usize>, end: usize| {
+        if let (Some(s), Some((kind, name))) = (start, sql_head(head)) {
+            out.push(sym(s + 1, end + 1, 0, &kind, &name));
+        }
+        head.clear();
+    };
+    for (i, line) in lines.iter().enumerate() {
+        // psql meta-commands (`\connect`) need no `;`.
+        if start.is_none() && !block && quote.is_none() && dollar.is_none() && line.trim_start().starts_with('\\') {
+            continue;
+        }
+        let cs: Vec<char> = line.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let (c, n) = (cs[k], cs.get(k + 1).copied());
+            if head.len() < 512 && (quote.is_some() || (!block && dollar.is_none())) {
+                head.push(if c.is_whitespace() { ' ' } else { c });
+            }
+            k += 1;
+            if block {
+                if c == '*' && n == Some('/') {
+                    (block, k) = (false, k + 1);
+                }
+            } else if let Some(tag) = &dollar {
+                if cs[k - 1..].starts_with(tag) {
+                    (k, dollar, last) = (k - 1 + tag.len(), None, i);
+                }
+            } else if let Some(q) = quote {
+                if c == q && n == Some(q) {
+                    k += 1;
+                } else if c == q {
+                    (quote, last) = (None, i);
+                }
+            } else if c == '-' && n == Some('-') {
+                head.pop();
+                break;
+            } else if c == '/' && n == Some('*') {
+                head.pop();
+                (block, k) = (true, k + 1);
+            } else if !c.is_whitespace() {
+                start = start.or(Some(i));
+                last = i;
+                let tag = word(&line[line.char_indices().nth(k).map_or(line.len(), |p| p.0)..], is_ident);
+                if c == '$' && (k == 1 || !is_ident(cs[k - 2])) && !tag.starts_with(|c: char| c.is_ascii_digit()) && cs.get(k + tag.chars().count()) == Some(&'$') {
+                    let t: Vec<char> = cs[k - 1..=k + tag.chars().count()].to_vec();
+                    k += t.len() - 1;
+                    dollar = Some(t);
+                } else if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                } else if c == '(' {
+                    parens += 1;
+                } else if c == ')' {
+                    parens = parens.saturating_sub(1);
+                } else if c == ';' && parens == 0 {
+                    finish(&mut head, start.take(), i);
+                }
+            }
+        }
+        head.push(' ');
+    }
+    finish(&mut head, start, last);
+    out
+}
+
+/// `(kind, name)` of a `CREATE …` or `ALTER TABLE` statement's head.
+fn sql_head(h: &str) -> Option<(String, String)> {
+    const MODS: &[&str] = &["GLOBAL", "LOCAL", "TEMPORARY", "TEMP", "UNLOGGED", "EXTERNAL", "VIRTUAL", "MATERIALIZED", "UNIQUE", "FULLTEXT", "SPATIAL", "CLUSTERED", "NONCLUSTERED", "TRANSIENT", "SECURE"];
+    const KINDS: &[&str] = &["TABLE", "VIEW", "INDEX", "FUNCTION", "PROCEDURE", "TRIGGER", "TYPE", "SCHEMA", "SEQUENCE"];
+    if let Some(mut r) = kw(h, "CREATE") {
+        while let Some(x) = kw(r, "OR").and_then(|x| kw(x, "REPLACE")).or_else(|| MODS.iter().find_map(|m| kw(r, m))) {
+            r = x;
+        }
+        let kind = KINDS.iter().find(|k| kw(r, k).is_some())?;
+        r = kw(r, kind)?;
+        while let Some(x) = kw(r, "CONCURRENTLY").or_else(|| kw(r, "IF").and_then(|x| kw(x, "NOT")).and_then(|x| kw(x, "EXISTS"))).or_else(|| kw(r, "AUTHORIZATION").filter(|_| *kind == "SCHEMA")) {
+            r = x;
+        }
+        let kind = kind.to_ascii_lowercase();
+        return match kw(r, "ON").filter(|_| kind == "index") {
+            Some(t) => Some((kind, format!("on {}", sql_name(t)?))),
+            None => Some((kind, sql_name(r)?)),
+        };
+    }
+    let mut r = kw(h, "ALTER")?;
+    r = kw(r, "FOREIGN").unwrap_or(r);
+    r = kw(r, "TABLE")?;
+    while let Some(x) = kw(r, "IF").and_then(|x| kw(x, "EXISTS")).or_else(|| kw(r, "ONLY")) {
+        r = x;
+    }
+    Some(("alter".into(), sql_name(r)?))
+}
+
+/// A possibly quoted, dot-qualified SQL name: `"s"."t"`, `[s].[t]`, `` `t` ``, `s.t`.
+fn sql_name(s: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut s = s.trim_start();
+    while parts.len() < 3 {
+        let Some(c) = s.chars().next() else { break };
+        let (part, rest) = match c {
+            '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let e = s[1..].find(close)? + 1;
+                (s[1..e].trim(), &s[e + 1..])
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let w = word(s, |c| is_ident(c) || c == '$');
+                (w, &s[w.len()..])
+            }
+            _ => break,
+        };
+        if part.is_empty() {
+            break;
+        }
+        parts.push(part);
+        match rest.trim_start().strip_prefix('.') {
+            Some(r) => s = r.trim_start(),
+            None => break,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// Comment and string rules for the brace scanners.
+struct Lang {
+    hash: bool,
+    slash: bool,
+    block: bool,
+    quotes: &'static str,
+    multiline: bool,
+}
+
+/// One line of a brace language: code without comments, brace depth before and after, whether it opened a
+/// brace, and whether it starts inside a comment or string.
+struct BraceLine {
+    code: String,
+    before: usize,
+    after: usize,
+    opened: bool,
+    hidden: bool,
+}
+
+fn brace_lines(lines: &[&str], lang: &Lang) -> Vec<BraceLine> {
+    let (mut depth, mut block, mut quote) = (0usize, false, None);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (hidden, before, mut opened, mut code) = (block || quote.is_some(), depth, false, String::new());
+        let cs: Vec<char> = line.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let (c, n) = (cs[k], cs.get(k + 1).copied());
+            k += 1;
+            if block {
+                if c == '*' && n == Some('/') {
+                    (block, k) = (false, k + 1);
+                    code.push(' ');
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                code.push(c);
+                if c == '\\' && q == '"' {
+                    code.extend(n);
+                    k += 1;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if (lang.slash && c == '/' && n == Some('/')) || (lang.hash && c == '#' && (k == 1 || cs[k - 2].is_whitespace() || cs[k - 2] == ';')) {
+                break;
+            }
+            if lang.block && c == '/' && n == Some('*') {
+                (block, k) = (true, k + 1);
+                continue;
+            }
+            if lang.quotes.contains(c) {
+                quote = Some(c);
+            } else if c == '{' {
+                (depth, opened) = (depth + 1, true);
+            } else if c == '}' {
+                depth = depth.saturating_sub(1);
+            }
+            code.push(c);
+        }
+        if !lang.multiline {
+            quote = None;
+        }
+        out.push(BraceLine { code, before, after: depth, opened, hidden });
+    }
+    out
+}
+
+/// Symbols of a brace language: `head(code, depth)` names a line as `(kind, name, needs a block)`; a symbol's
+/// block opens on its line or at a `{` starting the next code line and ends where the depth falls back.
+fn brace_syms(lines: &[&str], lang: &Lang, head: impl Fn(&str, usize) -> Option<(String, String, bool)>) -> Vec<Sym> {
+    let bl = brace_lines(lines, lang);
+    let mut out = Vec::new();
+    for (i, l) in bl.iter().enumerate().filter(|(_, l)| !l.hidden) {
+        let Some((kind, name, needs_block)) = head(l.code.trim(), l.before) else { continue };
+        let open = if l.opened {
+            Some(i)
+        } else {
+            (i + 1..bl.len()).find(|&j| !bl[j].code.trim().is_empty()).filter(|&j| bl[j].code.trim_start().starts_with('{'))
+        };
+        let end = open.map(|o| (o..bl.len()).find(|&j| bl[j].after <= l.before).unwrap_or(bl.len() - 1));
+        if needs_block && end.is_none() {
+            continue;
+        }
+        out.push(sym(i + 1, end.unwrap_or(i) + 1, l.before, &kind, &name));
+    }
+    out
+}
+
+fn proto_syms(lines: &[&str]) -> Vec<Sym> {
+    let lang = Lang { hash: false, slash: true, block: true, quotes: "\"'", multiline: false };
+    brace_syms(lines, &lang, |code, depth| {
+        let (kw, rest) = code.split_once(char::is_whitespace)?;
+        let name = word(rest.trim_start(), |c| is_ident(c) || c == '.');
+        match kw {
+            "package" if depth == 0 => Some(("package".into(), name.to_string(), false)),
+            "message" | "service" | "enum" | "oneof" | "extend" if !name.is_empty() => Some((kw.to_string(), name.to_string(), true)),
+            "rpc" if depth > 0 && !name.is_empty() => Some(("rpc".into(), name.to_string(), false)),
+            _ => None,
+        }
+    })
+}
+
+fn graphql_syms(lines: &[&str]) -> Vec<Sym> {
+    let lang = Lang { hash: true, slash: false, block: false, quotes: "\"", multiline: true };
+    brace_syms(lines, &lang, |code, depth| {
+        if depth > 0 {
+            return None;
+        }
+        let code = kw(code, "extend").unwrap_or(code);
+        let kind = word(code, is_ident);
+        let name = word(code[kind.len()..].trim_start(), |c| is_ident(c) || c == '@').to_string();
+        match kind {
+            "type" | "input" | "interface" | "enum" if !name.is_empty() => Some((kind.to_string(), name, true)),
+            "union" | "scalar" | "directive" if !name.is_empty() => Some((kind.to_string(), name, false)),
+            "fragment" if !name.is_empty() => Some(("fragment".into(), name, true)),
+            "schema" => Some(("schema".into(), String::new(), true)),
+            "query" | "mutation" | "subscription" => Some((kind.to_string(), name, true)),
+            _ => None,
+        }
+    })
+}
+
+fn hcl_syms(lines: &[&str]) -> Vec<Sym> {
+    let lang = Lang { hash: true, slash: true, block: true, quotes: "\"", multiline: false };
+    // A block label: `"quoted"` or a bare identifier, and the text after it.
+    fn label(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let l = match s.strip_prefix('"') {
+            Some(q) => &q[..q.find('"')?],
+            None => word(s, |c| is_ident(c) || c == '-'),
+        };
+        let used = if s.starts_with('"') { l.len() + 2 } else { l.len() };
+        (!l.is_empty()).then(|| (l, &s[used..]))
+    }
+    brace_syms(lines, &lang, |code, depth| {
+        if depth > 0 {
+            return None;
+        }
+        let kind = word(code, |c| is_ident(c) || c == '-');
+        let rest = &code[kind.len()..];
+        let block = |r: &str| r.trim_start().starts_with('{');
+        match kind {
+            "resource" | "data" => {
+                let (a, r) = label(rest)?;
+                let (b, r) = label(r)?;
+                block(r).then(|| (kind.to_string(), format!("{a}.{b}"), true))
+            }
+            "variable" | "output" | "module" | "provider" | "check" => {
+                let (a, r) = label(rest)?;
+                block(r).then(|| (kind.to_string(), a.to_string(), true))
+            }
+            "locals" | "terraform" | "moved" | "import" if block(rest) => Some((kind.to_string(), String::new(), true)),
+            _ if !kind.is_empty() && rest.trim_start().starts_with('=') && !rest.trim_start().starts_with("==") => Some((String::new(), kind.to_string(), false)),
+            _ => None,
+        }
+    })
+}
+
+// shortcut: `//` is not a comment in plain CSS, so SCSS/Less line comments are scanned as code; split by extension if they hide rules.
+fn css_syms(lines: &[&str]) -> Vec<Sym> {
+    let lang = Lang { hash: false, slash: false, block: true, quotes: "\"'", multiline: false };
+    brace_syms(lines, &lang, |code, depth| {
+        let sel = code.split('{').next()?.trim();
+        let ok = depth == 0 && !sel.is_empty() && !sel.contains(';') && !sel.ends_with(',') && sel.starts_with(|c: char| c.is_alphabetic() || ".#[:@*&>~+%".contains(c));
+        ok.then(|| (String::new(), sel.to_string(), true))
+    })
+}
+
+fn shell_syms(lines: &[&str]) -> Vec<Sym> {
+    const RESERVED: &[&str] = &["if", "for", "while", "until", "case", "select", "function", "time", "coproc"];
+    let lang = Lang { hash: true, slash: false, block: false, quotes: "\"'", multiline: false };
+    brace_syms(lines, &lang, |code, _| {
+        let name_ok = |c: char| is_ident(c) || ".:-".contains(c);
+        let (name, rest) = match kw(code, "function") {
+            Some(r) => {
+                let n = word(r, name_ok);
+                let r = r[n.len()..].trim_start();
+                (n, r.strip_prefix("()").or_else(|| r.strip_prefix('(').and_then(|r| r.trim_start().strip_prefix(')'))).unwrap_or(r))
+            }
+            None => {
+                let n = word(code, name_ok);
+                (n, code[n.len()..].trim_start().strip_prefix('(')?.trim_start().strip_prefix(')')?)
+            }
+        };
+        let rest = rest.trim_start();
+        let ok = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && !RESERVED.contains(&name) && (rest.is_empty() || rest.starts_with('{'));
+        ok.then(|| ("function".into(), name.to_string(), true))
+    })
+}
+
+/// `FROM` opens a stage that runs to the line before the next `FROM`; `ARG`, `ENTRYPOINT` and `CMD` sit inside it.
+// shortcut: heredoc bodies (`RUN <<EOF`) are read as instructions; skip them if they produce stray symbols.
+fn docker_syms(lines: &[&str]) -> Vec<Sym> {
+    let mut out: Vec<Sym> = Vec::new();
+    let mut stages = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let (start, mut end, mut text) = (i, i, String::new());
+        loop {
+            let l = lines[end].trim();
+            let comment = end > start && l.starts_with('#');
+            if !comment {
+                text.push_str(l.strip_suffix('\\').unwrap_or(l));
+                text.push(' ');
+            }
+            if (comment || l.ends_with('\\')) && end + 1 < lines.len() {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut w = text.split_whitespace();
+        let depth = usize::from(!stages.is_empty());
+        match w.next().unwrap_or("").to_ascii_uppercase().as_str() {
+            "FROM" => {
+                let mut w = w.skip_while(|x| x.starts_with("--"));
+                let image = w.next().unwrap_or("");
+                let alias = w.next().filter(|a| a.eq_ignore_ascii_case("as")).and_then(|_| w.next());
+                stages.push(out.len());
+                out.push(sym(start + 1, end + 1, 0, "stage", alias.unwrap_or(image)));
+            }
+            "ARG" => {
+                let names: Vec<&str> = w.map(|a| a.split('=').next().unwrap_or(a)).collect();
+                out.push(sym(start + 1, end + 1, depth, "arg", &names.join(", ")));
+            }
+            k @ ("ENTRYPOINT" | "CMD") => out.push(sym(start + 1, end + 1, depth, &k.to_ascii_lowercase(), "")),
+            _ => {}
+        }
+        i = end + 1;
+    }
+    for (k, &s) in stages.iter().enumerate() {
+        let mut bound = stages.get(k + 1).map_or(lines.len(), |&n| out[n].start - 1);
+        while bound > out[s].start && (lines[bound - 1].trim().is_empty() || lines[bound - 1].trim_start().starts_with('#')) {
+            bound -= 1;
+        }
+        out[s].end = bound;
+    }
+    out
+}
+
+/// A `name:` at column 0 that is not an assignment or a `.`-prefixed special target; it ends at its last
+/// tab-indented recipe line.
+fn make_syms(lines: &[&str]) -> Vec<Sym> {
+    let mut out = Vec::new();
+    let mut define = false;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if define {
+            define = t != "endef";
+            continue;
+        }
+        if t == "define" || t.starts_with("define ") {
+            define = true;
+            continue;
+        }
+        let Some((head, rest)) = l.split_once(':') else { continue };
+        let name = head.trim();
+        if l.starts_with(['\t', ' ', '#', '.']) || name.is_empty() || head.contains('=') || rest.starts_with('=') || rest.starts_with(":=") || name.matches('(').count() != name.matches(')').count() {
+            continue;
+        }
+        let mut end = i;
+        while lines[end].ends_with('\\') && end + 1 < lines.len() {
+            end += 1;
+        }
+        for (j, n) in lines.iter().enumerate().skip(end + 1) {
+            if n.starts_with('\t') {
+                end = j;
+            } else if !(n.trim().is_empty() || n.trim_start().starts_with('#')) {
+                break;
+            }
+        }
+        out.push(sym(i + 1, end + 1, 0, "target", name));
+    }
+    out
+}
+
 const DEF_WORDS: &[&str] = &[
     "fn", "func", "fun", "function", "def", "class", "struct", "enum", "interface", "trait", "impl",
     "module", "namespace", "object", "record", "protocol", "extension", "union", "sub", "proc", "macro",
@@ -433,7 +997,11 @@ mod tests {
     use super::*;
 
     fn outline(ext: &str, src: &str) -> String {
-        outline_source(ext, src).join("\n")
+        named(&format!("f.{ext}"), src)
+    }
+
+    fn named(file: &str, src: &str) -> String {
+        outline_source(Path::new(file), src).join("\n")
     }
 
     /// Every grammar loads, every query compiles, and one known symbol lands on its lines.
@@ -596,5 +1164,133 @@ mod tests {
         std::fs::write(&bin, [0u8, 1, 2]).unwrap();
         assert_eq!(outline_file(&bin, "x.bin"), "## x.bin (skipped: binary file)");
         assert!(outline_file(&dir.path().join("nope.rs"), "nope.rs").starts_with("## nope.rs\nERROR:"));
+    }
+
+    fn call(files: &[(&str, String)], paths: &[&str], max: Option<usize>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, src) in files {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        run(serde_json::json!({"cwd": dir.path(), "paths": paths, "maxChars": max})).unwrap()
+    }
+
+    const SQL: &str = "-- CREATE TABLE old (id INT);\n/* CREATE TABLE older (id INT); */\n\nCREATE TABLE parcels (\n    id TEXT PRIMARY KEY, -- ; not the end\n    note TEXT DEFAULT 'a;b'\n);\n\nCREATE INDEX parcels_by_status ON parcels (status);\nSELECT 'CREATE TABLE fake';\nCREATE OR REPLACE VIEW parcel_counts AS\n    SELECT status FROM parcels;\nALTER TABLE parcels ADD COLUMN x TEXT;\nCREATE FUNCTION f() RETURNS int AS $body$\n  SELECT 1; CREATE TABLE inner_t (x int);\n$body$ LANGUAGE sql;\nCREATE TABLE IF NOT EXISTS \"public\".\"Quoted\" (x int);\n";
+
+    #[test]
+    fn sql_lists_statements_and_skips_comments_and_strings() {
+        assert_eq!(
+            outline("sql", SQL),
+            "L4-7 table parcels\nL9 index parcels_by_status\nL11-12 view parcel_counts\nL13 alter parcels\nL14-16 function f\nL17 table public.Quoted"
+        );
+        assert_eq!(outline("sql", "CREATE UNIQUE INDEX CONCURRENTLY ON t (a)"), "L1 index on t");
+    }
+
+    #[test]
+    fn brace_languages_list_blocks() {
+        let proto = "syntax = \"proto3\";\npackage a.v1;\n// message Fake {\nmessage Parcel {\n  string id = 1;\n  message Inner {\n  }\n}\nenum ParcelStatus {\n  A = 0;\n}\nservice Parcels {\n  rpc GetParcel(Parcel) returns (Parcel);\n  rpc Watch(Parcel) returns (stream Parcel) {\n    option x = 1;\n  }\n}\n";
+        assert_eq!(outline("proto", proto), "L2 package a.v1\nL4-8 message Parcel\n  L6-7 message Inner\nL9-11 enum ParcelStatus\nL12-17 service Parcels\n  L13 rpc GetParcel\n  L14-16 rpc Watch");
+        let gql = "\"\"\"\ntype Fake in a description\n\"\"\"\ntype Parcel {\n  id: ID! # type Nope\n}\ninput ParcelFilter\n{\n  status: String\n}\nextend type Query {\n  parcel(id: ID!): Parcel\n}\nscalar Date\n";
+        assert_eq!(outline("graphql", gql), "L4-6 type Parcel\nL7-10 input ParcelFilter\nL11-13 type Query\nL14 scalar Date");
+        let tf = "resource \"aws_s3_bucket\" \"logs\" {\n  tags = {\n    a = \"}\"\n  }\n}\n# variable \"no\" {}\nvariable \"region\" {\n  default = \"eu\"\n}\nlocals {\n  x = 1\n}\nregion = \"eu\"\n";
+        assert_eq!(outline("tf", tf), "L1-5 resource aws_s3_bucket.logs\nL7-9 variable region\nL10-12 locals\nL13 region");
+        let css = "/* .old { } */\n:root {\n  --a: 1px;\n}\n@media (max-width: 600px) {\n  .badge { color: red; }\n}\n.badge-warn {\n  content: \"}\";\n}\n#id > a { }\n";
+        assert_eq!(outline("css", css), "L2-4 :root\nL5-7 @media (max-width: 600px)\nL8-10 .badge-warn\nL11 #id > a");
+        let sh = "#!/bin/sh\n# old() {\nbuild() {\n  echo \"${#x} }\"\n}\nfunction deploy {\n  build\n}\nfunction run_all()\n{\n  :\n}\nif x; then\n  y\nfi\n";
+        assert_eq!(outline("sh", sh), "L3-5 function build\nL6-8 function deploy\nL9-12 function run_all");
+    }
+
+    #[test]
+    fn dockerfile_and_makefile_by_file_name() {
+        let docker = "# syntax=docker/dockerfile:1\nARG BASE=rust\nFROM --platform=$X rust:1 AS build\nRUN cargo build \\\n  --release\n\nFROM debian:stable\nCOPY --from=build /app /app\nENTRYPOINT [\"/app\"]\n# trailing\n";
+        let want = "L2 arg BASE\nL3-5 stage build\nL7-9 stage debian:stable\n  L9 entrypoint";
+        for name in ["Dockerfile", "dockerfile.dev", "Containerfile", "api.dockerfile"] {
+            assert_eq!(named(name, docker), want, "{name}");
+        }
+        let make = ".PHONY: test test-api\nCC := clang\nX ?= 1\nY::= 2\n\ntest: test-api\n\ntest-api:\n\tpython3 -m unittest \\\n\t  -v\n\n# web\n\tstray\nother\ndefine T\nfake:\nendef\n%.o: %.c\n\t$(CC) $<\n";
+        let want = "L6 target test\nL8-13 target test-api\nL18-19 target %.o";
+        for name in ["Makefile", "GNUmakefile", "rules.mk"] {
+            assert_eq!(named(name, make), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn names_and_symbols_for_scanned_files() {
+        let make = ".PHONY: test-web\n\n# Web tests.\ntest-web:\n\tcd web && node --test\n\nlint:\n\ttrue\n";
+        let schema = format!("{SQL}{}", "-- filler\n".repeat(60));
+        let files = [("db/schema.sql", schema.clone()), ("Makefile", make.to_string())];
+        let out = call(&files, &["db/schema.sql#parcels"], None);
+        assert_eq!(out, "## Slice: db/schema.sql (77 lines)\n--- L4-7 ---\n4: CREATE TABLE parcels (\n5:     id TEXT PRIMARY KEY, -- ; not the end\n6:     note TEXT DEFAULT 'a;b'\n7: );");
+        assert_eq!(call(&files, &["Makefile#test-web"], None), "## Slice: Makefile (8 lines)\n--- L3-5 ---\n3: # Web tests.\n4: test-web:\n5: \tcd web && node --test");
+        assert!(call(&files, &["Makefile#nope"], None).starts_with("No definition named `nope` in Makefile; outline follows:\n## Makefile (8 lines)\nL4-5 target test-web"));
+        let syms = symbols_in(Path::new("db/schema.sql"), &schema);
+        assert_eq!(syms[0], (4, 7, "table parcels".to_string()));
+        assert_eq!(symbols_in(Path::new("Makefile"), make), vec![(4, 5, "target test-web".into()), (7, 8, "target lint".into())]);
+    }
+
+    /// Rows of the outline section for `name` in a joined `run` result.
+    fn section<'a>(out: &'a str, name: &str) -> &'a str {
+        let at = out.find(&format!("## {name} (")).unwrap();
+        out[at..].split("\n\n").next().unwrap()
+    }
+
+    fn targets(n: usize) -> String {
+        (0..n).map(|i| format!("target-{i}:\n\techo {i}\n")).collect()
+    }
+
+    #[test]
+    fn a_large_outline_is_cut_at_symbol_lines() {
+        let mut files: Vec<(String, String)> = (0..9).map(|i| (format!("s{i}.mk"), targets(2))).collect();
+        files.push(("big.mk".into(), targets(400)));
+        let files: Vec<(&str, String)> = files.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        let paths: Vec<&str> = files.iter().map(|f| f.0).collect();
+        let out = call(&files, &paths, None);
+        assert!(out.len() <= budget::CAP, "{}", out.len());
+        let big = section(&out, "big.mk");
+        let full = named("big.mk", &targets(400));
+        let (rows, last) = big.rsplit_once('\n').unwrap();
+        assert!(last.starts_with("... (+") && last.ends_with("-L800)") && last.contains(" more symbols in L"), "{last}");
+        assert!(rows.lines().skip(1).all(|r| full.lines().any(|f| f == r)), "{rows}");
+        assert!(out.ends_with("\n\n[truncated: 1/10 files omitted symbols; request fewer files or use file#Name]"), "{out}");
+        // One file alone: cut, no batch footer.
+        let one = call(&files[9..], &["big.mk"], Some(1000));
+        assert!(one.len() <= 1000 && one.contains("... (+") && !one.contains("[truncated"), "{one}");
+    }
+
+    #[test]
+    fn nested_symbols_are_left_out_first() {
+        let proto: String = (0..10).map(|t| format!("service S{t} {{\n{}}}\n", (0..30).map(|m| format!("  rpc Method{m}(A) returns (B);\n")).collect::<String>())).collect();
+        let out = call(&[("api.proto", proto)], &["api.proto"], Some(2000));
+        assert!(out.len() <= 2000);
+        for t in 0..10 {
+            assert!(out.lines().any(|l| l.ends_with(&format!(" service S{t}")) && !l.starts_with(' ')), "S{t} missing:\n{out}");
+        }
+        assert!(out.lines().last().unwrap().starts_with("... (+") && out.lines().filter(|l| l.contains("rpc ")).count() < 300);
+    }
+
+    #[test]
+    fn batch_footer_counts_cut_files_and_only_when_cut() {
+        let mut files: Vec<(String, String)> = (0..6).map(|i| (format!("s{i}.mk"), targets(3))).collect();
+        files.extend((0..4).map(|i| (format!("b{i}.mk"), targets(300))));
+        let files: Vec<(&str, String)> = files.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        let paths: Vec<&str> = files.iter().map(|f| f.0).collect();
+        let out = call(&files, &paths, None);
+        assert_eq!(out.lines().last().unwrap(), "[truncated: 4/10 files omitted symbols; request fewer files or use file#Name]");
+        let small = call(&files[..6], &paths[..6], None);
+        assert!(!small.lines().any(|l| l.starts_with("[truncated:")), "{small}");
+    }
+
+    #[test]
+    fn output_never_exceeds_the_budget() {
+        let files: Vec<(String, String)> = (0..40).map(|i| (format!("f{i}.mk"), targets(i * 37 % 500))).collect();
+        let files: Vec<(&str, String)> = files.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        for k in [1, 2, 7, 40] {
+            let paths: Vec<&str> = files[..k].iter().map(|f| f.0).collect();
+            for max in [1000, 1500, 4000, budget::CAP] {
+                let out = call(&files[..k], &paths, Some(max));
+                assert!(out.len() <= max, "{k} files, {max}: {}", out.len());
+            }
+        }
     }
 }

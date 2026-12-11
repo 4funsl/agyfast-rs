@@ -17,12 +17,12 @@ pub fn tools() -> Value {
     json!([
         tool(
             "search",
-            "1-20 searches concurrently in one call; honors .gitignore; text and regex skip lockfiles, `*.min.*` and `*.map` unless `glob` or a file `path` names them. Content hits carry `Lstart-end` enclosing-symbol ranges. For hits you will read or edit set `definition: true` instead of following up with `read_file`.",
+            "1-20 searches concurrently in one call; honors .gitignore; text and regex skip lockfiles, `*.min.*` and `*.map` unless `glob` or a file `path` names them. Content hits carry `Lstart-end` enclosing-symbol ranges; a text or regex query with 3 or fewer hits returns their whole definitions, so edit from those lines instead of following up with `read_file`. `symbol` finds one name: definitions first, then imports, uses, tests.",
             &["queries"],
             json!({
                 "queries": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
                     "type": "object", "required": ["type", "pattern"], "properties": {
-                        "type": {"type": "string", "enum": ["text", "regex", "glob", "fuzzy", "git"]},
+                        "type": {"type": "string", "enum": ["text", "regex", "symbol", "glob", "fuzzy", "git"], "description": "symbol: `pattern` is one identifier."},
                         "pattern": {"type": "string", "description": "For git: read-only arguments, e.g. `status --short`."},
                         "path": {"type": "string"},
                         "glob": {"type": "string", "description": "File filter."},
@@ -31,8 +31,8 @@ pub fn tools() -> Value {
                         "outputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
                         "sortBy": {"type": "string", "enum": ["path", "mtime"]},
                         "caseSensitive": {"type": "boolean"},
-                        "contextLines": {"type": "integer", "description": "0-5, larger is clamped; use definition: true for whole functions."},
-                        "definition": {"type": "boolean", "description": "Show each hit's whole enclosing definition (<=60 lines, else ±10) instead of contextLines."},
+                        "contextLines": {"type": "integer", "description": "0-5, larger is clamped; use definition: true for whole functions. Setting it keeps a query with few hits plain."},
+                        "definition": {"type": "boolean", "description": "Show each hit's whole enclosing definition (<=60 lines, else ±10) instead of contextLines. Automatic for 3 or fewer hits; false keeps the matching lines only."},
                         "maxResults": {"type": "integer", "description": "1-200."}
                     }
                 }},
@@ -41,7 +41,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "outline",
-            "Symbols with line ranges for up to 40 files (Rust, TS/JS, Python, Go, JSON/TOML/YAML, Markdown headings). Files of at most 60 lines come back whole and numbered. `file#Name[,Name]` returns those definitions' numbered source instead.",
+            "Symbols with line ranges for up to 40 files (Rust, TS/JS, Python, Go, JSON/TOML/YAML, Markdown headings, SQL, proto, GraphQL, Terraform, Dockerfile, Makefile, CSS, shell). Files of at most 60 lines come back whole and numbered; a batch over the byte cap drops nested symbols first and says how many files were cut. `file#Name[,Name]` returns those definitions' numbered source instead.",
             &["paths"],
             json!({
                 "paths": {"type": "array", "minItems": 1, "maxItems": 40, "items": {"type": "string"}},
@@ -76,7 +76,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "check",
-            "Run 1-12 non-interactive commands concurrently with timeouts; cargo, test-runner and linter output is compressed to errors and a summary. Use it for any build/test/lint command, even one; `&&` steps run in order. CI=1 is set when unset (clear it with `CI= <command>`).",
+            "Run 1-12 non-interactive commands concurrently, at most 150s per call (a command that could not start is `NOT RUN`: send it again); cargo, test-runner and linter output is compressed to errors and a summary, and a passing line is marked when 0 tests ran. Use it for any build/test/lint command, even one; `&&` steps run in order. CI=1 is set when unset (clear it with `CI= <command>`).",
             &["commands"],
             json!({
                 "commands": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
@@ -103,6 +103,7 @@ mod tests {
         // The host re-sends the rules on every turn.
         let rules = include_str!("../../plugin/rules/AGENTS.md");
         assert!(rules.contains("Never spend a turn on `update_steps` alone"));
+        assert!(rules.contains("Send a `check` or `search` in the same turn as the `read_file` calls") && rules.contains("`symbol`"));
         assert!(rules.len() <= 3000, "{} bytes", rules.len());
     }
 }

@@ -83,6 +83,8 @@ fn schema_has_no_clamp_bounds_and_the_server_clamps_or_rejects_integers() {
     assert!(field("search", "contextLines")["description"].as_str().unwrap().contains("definition: true"));
     let described = |tool: &str| tools.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["description"].as_str().unwrap().to_string();
     assert!(described("search").contains("lockfiles") && described("check").contains("CI=1"));
+    assert!(described("search").contains("`symbol`") && described("search").contains("3 or fewer hits"));
+    assert!(described("check").contains("150s") && described("check").contains("NOT RUN") && described("outline").contains("SQL"));
     assert_eq!(field("edit", "startLine")["description"], "1-based range with endLine that picks one of several matches; a target found once in the file is applied wherever it is. Omit unless the target matches more than once.");
     let list = tools.as_array().unwrap();
     let prop = |tool: &str, f: &str| list.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"][f].clone();

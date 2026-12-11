@@ -7,9 +7,9 @@ use serde_json::{Map, Value, json};
 use std::io::Read;
 
 const HELP: &str = r#"agyfast-rs cli <tool> [--cwd DIR] [--max-chars N] [--json '{...}' | --stdin] ...
-  search   [modifiers] --text|--regex|--glob|--fuzzy|--git PATTERN  (repeatable; modifiers apply to the next query)
+  search   [modifiers] --text|--regex|--symbol|--glob|--fuzzy|--git PATTERN  (repeatable; modifiers apply to the next query)
            modifiers: --path P --glob-filter G --file-type T --output-mode content|files_with_matches|count
-                      --sort-by path|mtime --context N --max-results N --ignore-case --multiline --definition
+                      --sort-by path|mtime --context N --max-results N --ignore-case --multiline --definition|--no-definition
   outline  FILE[#NAME[,NAME]]...
   slices   [--outline FILE]... FILE:START-END[,START-END]...
   edit     [--best-effort] [--dry-run] [--verify CMD] [--verify-timeout S] [--max-verify-chars N] --stdin   ({"edits":[...]} on stdin)
@@ -88,8 +88,8 @@ fn build(tool: &str, args: &[String]) -> Result<Value, String> {
             "--max-results" => drop(query.insert("maxResults".into(), number(value()?)?.into())),
             "--ignore-case" => drop(query.insert("caseSensitive".into(), false.into())),
             "--multiline" => drop(query.insert("multiline".into(), true.into())),
-            "--definition" => drop(query.insert("definition".into(), true.into())),
-            "--text" | "--regex" | "--glob" | "--fuzzy" | "--git" | "--pattern" => {
+            "--definition" | "--no-definition" => drop(query.insert("definition".into(), (arg == "--definition").into())),
+            "--text" | "--regex" | "--symbol" | "--glob" | "--fuzzy" | "--git" | "--pattern" => {
                 let mut q = std::mem::take(&mut query);
                 if arg != "--pattern" {
                     q.insert("type".into(), arg[2..].into());
@@ -280,6 +280,8 @@ mod tests {
                 {"type": "git", "pattern": "status --short"}
             ]})
         );
+        let v = build("batch_search", &args(&["--max-results", "5", "--symbol", "calc_score", "--no-definition", "--text", "x"])).unwrap();
+        assert_eq!(v, json!({"queries": [{"type": "symbol", "pattern": "calc_score", "maxResults": 5}, {"type": "text", "pattern": "x", "definition": false}]}));
     }
 
     #[test]

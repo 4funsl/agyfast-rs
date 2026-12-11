@@ -1,4 +1,4 @@
-//! batch_search: 1-20 text/regex/glob/fuzzy/read-only-git queries run
+//! batch_search: 1-20 text/regex/symbol/glob/fuzzy/read-only-git queries run
 //! concurrently; each result is printed under its own header.
 
 use crate::core::{budget, cwd};
@@ -46,8 +46,7 @@ struct Query {
     case_sensitive: Option<bool>,
     context_lines: Option<usize>,
     max_results: Option<usize>,
-    #[serde(default)]
-    definition: bool,
+    definition: Option<bool>,
 }
 
 /// Build/cache directories skipped even when not gitignored.
@@ -92,9 +91,10 @@ pub fn run(args: Value) -> Result<String, String> {
         })
         .collect();
     let lens: Vec<usize> = parts.iter().map(|p| p.2).collect();
-    let hit_defs: Vec<bool> = args.queries.iter().zip(&parts).filter(|(_, (_, b, _))| matches!(b, Body::Hits(_))).map(|(q, _)| q.definition).collect();
+    // Requested or automatic: a widening matcher means the hits were rendered with definitions.
+    let plain = parts.iter().any(|(_, b, _)| matches!(b, Body::Hits(h) if h.matcher.is_none()));
     let limit = budget::limit(args.max_chars, 500);
-    let tip = !hit_defs.iter().all(|d| *d) && limit >= TIP.len() + 1 + 300;
+    let tip = plain && limit >= TIP.len() + 1 + 300;
     let out = budget::join_fair_by(&lens, if tip { limit - TIP.len() - 1 } else { limit }, |i, share| {
         let (h, b, _) = &parts[i];
         budget::fold(&format!("{h}\n{}", b.fit(share.saturating_sub(h.len() + 1))), share)
@@ -153,6 +153,9 @@ fn fit_list(items: &[String], total: usize, what: &str, room: usize) -> String {
 }
 
 fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, String> {
+    if q.kind == "symbol" && q.pattern.trim().is_empty() {
+        return Err("a symbol pattern must be an identifier, e.g. `calc_score`".into());
+    }
     // Whitespace is a real text/regex pattern (a tab, two spaces); elsewhere it means nothing.
     if q.pattern.is_empty() || (q.pattern.trim().is_empty() && !matches!(q.kind.as_str(), "text" | "regex")) {
         return Err("pattern must not be empty".into());
@@ -182,7 +185,8 @@ fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, Str
             Ok(list(&paths, base, q.max_results.unwrap_or(30)))
         }
         "text" | "regex" => search(q, &root, base, unreadable),
-        other => Err(format!("unknown query type `{other}` (text, regex, glob, fuzzy, git)")),
+        "symbol" => symbol(q, &root, base, unreadable),
+        other => Err(format!("unknown query type `{other}` (text, regex, glob, fuzzy, git, symbol)")),
     }
 }
 
@@ -374,7 +378,7 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
     }
     // Content is cut by the byte budget; maxResults, when given, also caps the count.
     let max = q.max_results.unwrap_or(if mode == "content" { 200 } else { 40 }).clamp(1, 200);
-    let def = q.definition && mode == "content";
+    let def = q.definition == Some(true) && mode == "content";
     let ctx = if mode == "content" && !def { q.context_lines.unwrap_or(0).min(5) } else { 0 };
     let mut mb = RegexMatcherBuilder::new();
     mb.case_insensitive(q.case_sensitive == Some(false))
@@ -387,36 +391,10 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
         mb.line_terminator(Some(b'\n'));
     }
     let matcher = mb.build(&q.pattern).map_err(|e| format!("invalid {} pattern: {e}", q.kind))?;
-    let mut skipped = 0;
-    let files = walk(root, q, true, unreadable, Some(&mut skipped))?;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let errors = AtomicUsize::new(0);
-    let hits: Vec<(PathBuf, Collect)> = files
-        .into_par_iter()
-        .filter_map(|f| {
-            // List modes print counts only, so they store no lines.
-            let mut sink =
-                Collect { matcher: &matcher, cap: if mode == "content" { max } else { 0 }, lines: Vec::new(), stored: 0, count: 0, closed: false, binary: false };
-            if SearcherBuilder::new()
-                .binary_detection(BinaryDetection::quit(0))
-                .multi_line(q.multiline)
-                .before_context(ctx)
-                .after_context(ctx)
-                .build()
-                .search_path(&matcher, &f, &mut sink)
-                .is_err() {
-                errors.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-            (sink.count > 0 && !sink.binary).then_some((f, sink))
-        })
-        .collect();
-    *unreadable += errors.into_inner();
+    // List modes print counts only, so they store no lines.
+    let (hits, skipped) = grep(q, root, &matcher, if mode == "content" { max } else { 0 }, ctx, unreadable)?;
     if hits.is_empty() {
-        return Ok(Body::Text(match skipped {
-            0 => "(no matches)".into(),
-            n => format!("(no matches; {n} lockfile, minified or map file{} skipped: name one in glob or path to search it)", if n == 1 { "" } else { "s" }),
-        }));
+        return Ok(no_matches(skipped));
     }
     if mode != "content" {
         let items = hits
@@ -426,6 +404,8 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
             .collect();
         return Ok(Body::List(items, hits.len(), "files"));
     }
+    // A narrow query is answered with definitions unless the caller chose the plain form.
+    let narrow = q.definition.is_none() && q.context_lines.is_none() && hits.iter().map(|h| h.1.count).sum::<usize>() <= 3;
     let mut files: Vec<FileHits> = hits
         .into_iter()
         .map(|(f, s)| FileHits { path: rel(base, &f), lines: s.lines, abs: f, count: s.count })
@@ -433,7 +413,196 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
     // Source before documentation, so a capped result is not spent on Markdown; the sort is stable.
     files.sort_by_key(|f| is_doc(&f.path));
     let split = files.partition_point(|f| !is_doc(&f.path));
-    Ok(Body::Hits(Hits { files, split, ctx, cap: max, matcher: def.then_some(matcher) }))
+    Ok(Body::Hits(Hits { files, split, ctx, cap: max, matcher: (def || narrow).then_some(matcher) }))
+}
+
+fn no_matches(skipped: usize) -> Body {
+    Body::Text(match skipped {
+        0 => "(no matches)".into(),
+        n => format!("(no matches; {n} lockfile, minified or map file{} skipped: name one in glob or path to search it)", if n == 1 { "" } else { "s" }),
+    })
+}
+
+/// Files under `root` with a line matching `matcher`, each keeping up to `cap` matching lines plus
+/// `ctx` lines of context, and the number of generated files skipped.
+fn grep<'m>(q: &Query, root: &Path, matcher: &'m RegexMatcher, cap: usize, ctx: usize, unreadable: &mut usize) -> Result<(Vec<(PathBuf, Collect<'m>)>, usize), String> {
+    let mut skipped = 0;
+    let files = walk(root, q, true, unreadable, Some(&mut skipped))?;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let errors = AtomicUsize::new(0);
+    let hits = files
+        .into_par_iter()
+        .filter_map(|f| {
+            let mut sink = Collect { matcher, cap, lines: Vec::new(), stored: 0, count: 0, closed: false, binary: false };
+            if SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(0))
+                .multi_line(q.multiline)
+                .before_context(ctx)
+                .after_context(ctx)
+                .build()
+                .search_path(matcher, &f, &mut sink)
+                .is_err() {
+                errors.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            (sink.count > 0 && !sink.binary).then_some((f, sink))
+        })
+        .collect();
+    *unreadable += errors.into_inner();
+    Ok((hits, skipped))
+}
+
+const GROUPS: [&str; 4] = ["definitions", "exports/imports", "usages", "tests/comments"];
+const TESTS: usize = 3;
+/// Matching lines kept per file by a symbol query; the rest are only counted.
+const SYMBOL_SCAN: usize = 1000;
+
+fn regex_escape(s: &str) -> String {
+    s.chars().fold(String::new(), |mut out, c| {
+        if r"\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+        out
+    })
+}
+
+/// The per-hit role test of a symbol query, ported from upstream `createSymbolClassifier`
+/// (lookaheads rewritten as consuming groups: only `is_match` is asked).
+struct Classifier {
+    name: RegexMatcher,
+    tests: RegexMatcher,
+    imports: RegexMatcher,
+    defs: RegexMatcher,
+    bare: Option<RegexMatcher>,
+    c_method: RegexMatcher,
+    stmt: RegexMatcher,
+}
+
+const C_EXTS: &[&str] = &["java", "kt", "kts", "cs", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "m", "mm", "swift"];
+
+impl Classifier {
+    fn new(name: &str, ci: bool) -> Result<Self, String> {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let s = format!("{}{}{}", if word(name.chars().next()) { r"\b" } else { "" }, regex_escape(name), if word(name.chars().last()) { r"\b" } else { "" });
+        let build = |p: &str, ci: bool| RegexMatcherBuilder::new().case_insensitive(ci).build(p).map_err(|e| format!("invalid symbol pattern: {e}"));
+        let m = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
+        let defs = [
+            format!(r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace)\s+{s}(?:\s|[<(={{:;]|$)"),
+            format!(r"^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s+{s}\s*(?::[^=]+)?=(?:[^=]|$)"),
+            format!(r"^(?:{m}\s+)+\*?{s}\s*(?:<[^>]*>)?\s*\("),
+            format!(r"^(?:(?:async\s+)?def\s+{s}\s*\(|class\s+{s}\s*(?:\(|:))"),
+            format!(r"^(?:func\s+(?:\([^)]*\)\s*)?{s}\s*(?:\[[^\]]*\])?\s*\(|type\s+{s}(?:\s|\[|$))"),
+            format!(r#"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern(?:\s+"[^"]*")?\s+)?(?:fn|struct|enum|trait|type|mod|macro_rules!)\s+{s}(?:\s|[<({{:;!]|$)"#),
+            format!(r"^(?:(?:{m}|template\s*<[^>]*>)\s+)*(?:class|interface|struct|enum|record)\s+{s}(?:\s|[<:{{;]|$)"),
+            format!(r"^{m}\s+[A-Za-z0-9_:<>,\s*\&\[\]?\~]+\s+(?:[A-Za-z_][A-Za-z0-9_:]*::)?{s}\s*(?:<[^>]*>)?\s*\("),
+        ];
+        let ctrl = ["if", "for", "while", "switch", "catch", "with"].contains(&name);
+        Ok(Classifier {
+            name: RegexMatcherBuilder::new().case_insensitive(ci).line_terminator(Some(b'\n')).build(&s).map_err(|e| format!("invalid symbol pattern: {e}"))?,
+            tests: build(r"(?:^|/)(?:test|tests|__tests__|spec|specs)/|\.(?:test|spec)\.[^.]+$|(?:^|/)test_[^/]+\.py$|_test\.go$", true)?,
+            imports: build(&format!(r"^(?:import\b|export\s+(?:type\s+)?\{{|export\s+\*|export\s+default\s+{s}(?:[^A-Za-z0-9_$]|$)|from\s+\S+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+|(?:module\.)?exports(?:\.[A-Za-z0-9_$]+)?\s*=|\#include\b)|\brequire\s*\("), ci)?,
+            defs: build(&defs.map(|d| format!("(?:{d})")).join("|"), ci)?,
+            bare: if ctrl { None } else { Some(build(&format!(r"^\*?{s}\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{{;]+)?\s*\{{"), ci)?) },
+            c_method: build(&format!(r"^[A-Za-z_~][A-Za-z0-9_:<>,\s*\&\[\]?]*\s+(?:[A-Za-z_][A-Za-z0-9_:]*::)?{s}\s*(?:<[^>]*>)?\s*\("), ci)?,
+            stmt: build(r"^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b", false)?,
+        })
+    }
+
+    /// Group index into `GROUPS` for a hit on line `n` of `path`, and for a definition the outline
+    /// symbol it starts, if any. `syms` empty: the file has no outline, so the regexes decide.
+    fn group(&self, path: &str, line: &str, n: usize, syms: &[(usize, usize, String)]) -> (usize, Option<(usize, usize)>) {
+        let is = |m: &RegexMatcher, t: &str| m.is_match(t.as_bytes()).unwrap_or(false);
+        let t = line.trim();
+        let comment = ["//", "/*", "*"].iter().any(|c| t.starts_with(c)) || (t.starts_with('#') && !t.starts_with("#include") && !t.starts_with("#["));
+        if t.is_empty() || comment || is(&self.tests, path) {
+            return (TESTS, None);
+        }
+        if is(&self.imports, t) {
+            return (1, None);
+        }
+        if !syms.is_empty() {
+            return match syms.iter().rfind(|s| s.0 == n && is(&self.name, &s.2)) {
+                Some(s) => (0, Some((s.0, s.1))),
+                None => (2, None),
+            };
+        }
+        let c_like = path.rsplit_once('.').is_some_and(|(_, e)| C_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+        let def = is(&self.defs, t)
+            || self.bare.as_ref().is_some_and(|b| is(b, t))
+            || (c_like && !is(&self.stmt, t) && is(&self.c_method, t));
+        (if def { 0 } else { 2 }, None)
+    }
+}
+
+/// Word-bounded search grouped by role; short definitions are printed whole.
+fn symbol(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result<Body, String> {
+    let name = q.pattern.trim();
+    let cls = Classifier::new(name, q.case_sensitive == Some(false))?;
+    let max = q.max_results.unwrap_or(40).clamp(1, 200);
+    let (hits, skipped) = grep(q, root, &cls.name, SYMBOL_SCAN, 0, unreadable)?;
+    if hits.is_empty() {
+        return Ok(no_matches(skipped));
+    }
+    // (group, path, rendered lines) per hit, and hits past the scan cap: (all, in tests).
+    let per_file: Vec<_> = hits
+        .par_iter()
+        .map(|(f, c)| {
+            let path = rel(base, f);
+            let src = outline::read_text(f).unwrap_or_default();
+            let syms = outline::symbols_in(f, &src);
+            let lines: Vec<&str> = src.lines().collect();
+            let items: Vec<(usize, String, String)> = c
+                .lines
+                .iter()
+                .map(|l| {
+                    let n = l.n as usize;
+                    let (g, def) = cls.group(&path, &l.text, n, &syms);
+                    let text = match def {
+                        Some((a, b)) if b - a < WHOLE && b <= lines.len() => (a..=b)
+                            .map(|k| if k == n { format!(" {k}: {}", l.text) } else { format!(" {k}- {}", snippet(&cls.name, lines[k - 1], false)) })
+                            .map(|s| s.trim_end().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Some((a, b)) => format!(" {}\n {n}: {}", outline::span(a, b), l.text),
+                        None => format!(" {n}: {}", l.text),
+                    };
+                    (g, path.clone(), text.trim_end().to_string())
+                })
+                .collect();
+            let unscanned = c.count - c.stored;
+            (items, unscanned, if cls.tests.is_match(path.as_bytes()).unwrap_or(false) { unscanned } else { 0 })
+        })
+        .collect();
+    let (mut left, mut left_tests) = (0, 0);
+    let mut items = Vec::new();
+    for (it, u, ut) in per_file {
+        items.extend(it);
+        (left, left_tests) = (left + u, left_tests + ut);
+    }
+    // Stable: files stay in path order inside each group.
+    items.sort_by_key(|i| i.0);
+    for i in items.iter().skip(max) {
+        left += 1;
+        left_tests += usize::from(i.0 == TESTS);
+    }
+    let mut out = String::new();
+    let (mut group, mut file) = (usize::MAX, "");
+    for (g, path, text) in items.iter().take(max) {
+        if *g != group {
+            let _ = writeln!(out, "[{}]", GROUPS[*g]);
+            (group, file) = (*g, "");
+        }
+        if path != file {
+            let _ = writeln!(out, "{path}");
+            file = path;
+        }
+        let _ = writeln!(out, "{text}");
+    }
+    if left > 0 {
+        let _ = write!(out, "... [{left} hits left out, {left_tests} of them in tests and comments; raise maxResults or narrow path]");
+    }
+    Ok(Body::Text(out.trim_end().to_string()))
 }
 
 /// Lines `(first, last)` shown for a hit at line `n`: its innermost enclosing definition, clipped
@@ -499,7 +668,7 @@ struct Hits {
     split: usize,
     ctx: usize,
     cap: usize,
-    /// `Some` when `definition: true`: widens visited files lazily.
+    /// `Some` for `definition: true` or a narrow query: widens visited files lazily.
     matcher: Option<RegexMatcher>,
 }
 
@@ -782,8 +951,10 @@ fn split_args(s: &str) -> Result<Vec<String>, String> {
 
 const GIT_SUBCMDS: &[&str] = &[
     "status", "log", "diff", "show", "blame", "ls-files", "rev-parse", "grep", "describe", "shortlog", "branch",
-    "tag", "remote", "stash",
+    "tag", "remote", "stash", "ls-tree", "rev-list", "cat-file",
 ];
+/// Every option `cat-file` takes before `--`, spelled in full: no batch, filter or textconv mode.
+const CAT_FILE_OPTS: &[&str] = &["-t", "-s", "-p", "-e", "--allow-unknown-type", "--use-mailmap", "--no-use-mailmap", "--mailmap", "--no-mailmap"];
 /// Long options that write files, run programs or redirect the repository.
 /// Abbreviations are rejected too because git accepts unique prefixes.
 const GIT_FORBIDDEN: &[&str] = &[
@@ -941,6 +1112,17 @@ fn git_args(pattern: &str) -> Result<Vec<String>, String> {
         }
         "diff" | "log" | "show" => args.extend(["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"].map(String::from)),
         "blame" => args.push("--no-textconv".into()),
+        "rev-list" => {
+            if let Some(a) = rest.iter().take_while(|a| *a != "--").find(|a| a.starts_with("--std")) {
+                return Err(format!("`{a}` is not allowed in read-only git rev-list (it reads standard input)"));
+            }
+            args.extend(["--no-ext-diff", "--no-textconv"].map(String::from));
+        }
+        "cat-file" => {
+            if let Some(a) = rest.iter().take_while(|a| *a != "--").find(|a| a.starts_with('-') && !CAT_FILE_OPTS.contains(&a.as_str())) {
+                return Err(format!("`{a}` is not allowed in read-only git cat-file; options: {}", CAT_FILE_OPTS.join(", ")));
+            }
+        }
         _ => {}
     }
     args.extend(rest.iter().cloned());
@@ -1139,9 +1321,9 @@ mod tests {
         let out = call(
             dir.path(),
             json!([
-                {"type": "text", "pattern": "needle"},
+                {"type": "text", "pattern": "needle", "definition": false},
                 {"type": "regex", "pattern": "привіт\\s*=", "contextLines": 1},
-                {"type": "text", "pattern": "NEEDLE", "caseSensitive": false, "fileType": "py"},
+                {"type": "text", "pattern": "NEEDLE", "caseSensitive": false, "fileType": "py", "definition": false},
                 {"type": "regex", "pattern": "([", "path": "src"},
                 {"type": "text", "pattern": "x", "path": "missing"},
                 {"type": "glob", "pattern": "src/*.{rs,py}"},
@@ -1255,8 +1437,8 @@ mod tests {
         }
         // The tip shows for plain content queries only, never for glob-only or all-definition batches.
         let run_tip = |q: Value| run(json!({"cwd": dir.path(), "queries": q})).unwrap().ends_with(TIP);
-        assert!(run_tip(json!([{"type": "text", "pattern": "hit"}])));
-        assert!(run_tip(json!([{"type": "text", "pattern": "hit"}, {"type": "text", "pattern": "hit", "definition": true}])));
+        assert!(run_tip(json!([{"type": "text", "pattern": "hit", "definition": false}])));
+        assert!(run_tip(json!([{"type": "text", "pattern": "hit", "definition": false}, {"type": "text", "pattern": "hit", "definition": true}])));
         assert!(!run_tip(json!([{"type": "text", "pattern": "hit", "definition": true}])));
         assert!(!run_tip(json!([{"type": "glob", "pattern": "*.rs"}])));
         if !cfg!(feature = "lang-rust") {
@@ -1355,7 +1537,7 @@ mod tests {
     fn multiline_matches_within_and_across_lines() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "foo\nbar\n").unwrap();
-        let out = call(dir.path(), json!([{"type": "regex", "pattern": "fo+", "multiline": true}, {"type": "regex", "pattern": "foo\\nbar", "multiline": true}]));
+        let out = call(dir.path(), json!([{"type": "regex", "pattern": "fo+", "multiline": true, "definition": false}, {"type": "regex", "pattern": "foo\\nbar", "multiline": true, "definition": false}]));
         let s: Vec<&str> = out.split("\n\n").collect();
         assert!(s[0].ends_with("a.txt\n 1: foo") && s[1].ends_with("a.txt\n 1: foo\n 2: bar"), "{out}");
     }
@@ -1460,6 +1642,202 @@ mod tests {
         let s: Vec<&str> = out.split("\n\n").collect();
         assert!(s[0].ends_with("a.txt\n 1: a\tb") && s[1].ends_with("a.txt\n 1: a\tb"), "{out}");
         assert!(s[2..].iter().all(|q| q.ends_with("Error: pattern must not be empty")), "{out}");
+    }
+
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (f, body) in files {
+            let p = dir.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        dir
+    }
+
+    fn twelve(name: &str, hit: &str) -> String {
+        let body: String = (2..=10).map(|i| format!("    let v{i} = {i};\n")).collect();
+        format!("fn {name}() {{\n{body}    {hit}();\n}}\n")
+    }
+
+    #[test]
+    fn narrow_queries_come_back_with_their_definitions() {
+        let dir = tree(&[("a.rs", &twelve("one", "needle")), ("b.rs", &twelve("two", "pin")), ("c.rs", &twelve("three", "pin")), ("d.rs", &twelve("four", "pin"))]);
+        let raw = |q: Value| run(json!({"cwd": dir.path(), "queries": [q]})).unwrap();
+        // One hit in a 12-line function: all 12 lines, marker above, and no tip.
+        let out = raw(json!({"type": "text", "pattern": "needle"}));
+        assert!(!out.lines().any(|l| l.starts_with("Tip:")), "{out}");
+        assert!(out.contains(" 11:     needle();") && out.contains(" 12- }"), "{out}");
+        if cfg!(feature = "lang-rust") {
+            assert!(out.contains("a.rs\n L1-12 fn one()\n 1- fn one() {\n 2-     let v2 = 2;"), "{out}");
+        }
+        // Three hits in three files: each block is widened.
+        let out = raw(json!({"type": "text", "pattern": "pin", "glob": "[bcd].rs"}));
+        assert_eq!(out.matches("();\n 12- }").count(), 3, "{out}");
+        assert!(!out.contains("Tip:"), "{out}");
+        // Four hits stay plain.
+        fs::write(dir.path().join("e.rs"), "fn five() {\n    pin();\n}\n").unwrap();
+        let out = raw(json!({"type": "text", "pattern": "pin"}));
+        assert!(!out.contains("- }") && !out.contains("let v") && out.ends_with(TIP), "{out}");
+        // The caller keeps the plain form.
+        let out = untip(raw(json!({"type": "text", "pattern": "needle", "definition": false})));
+        let rs = if cfg!(feature = "lang-rust") { " L1-12 fn one()\n" } else { "" };
+        assert_eq!(out, format!("## Query 1 [text] needle\na.rs\n{rs} 11:     needle();"));
+        let out = untip(raw(json!({"type": "regex", "pattern": "need+le", "contextLines": 2})));
+        assert!(out.ends_with(" 9-     let v9 = 9;\n 10-     let v10 = 10;\n 11:     needle();\n 12- }"), "{out}");
+        assert!(!out.contains(" 8-"), "{out}");
+        // Narrow next to a plain query: the plain one still earns the tip.
+        let out = run(json!({"cwd": dir.path(), "queries": [{"type": "text", "pattern": "needle"}, {"type": "text", "pattern": "pin"}]})).unwrap();
+        assert!(out.ends_with(TIP), "{out}");
+    }
+
+    fn rust_tree() -> tempfile::TempDir {
+        tree(&[
+            ("src/core.rs", "pub fn calc_score(x: u32) -> u32 {\n    x * 2\n}\n\npub fn calc_scores() {}\n"),
+            ("src/main.rs", "use crate::core::calc_score;\n\nfn main() {\n    // calc_score doubles\n    println!(\"{}\", calc_score(2));\n}\n"),
+            ("tests/score.rs", "#[test]\nfn doubles() {\n    assert_eq!(calc_score(2), 4);\n}\n"),
+        ])
+    }
+
+    #[test]
+    fn symbol_groups_hits_by_role() {
+        let dir = rust_tree();
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "calc_score"}]));
+        // Without the grammar the definition is found by regex and has no range to print whole.
+        let whole = if cfg!(feature = "lang-rust") { "\n 2-     x * 2\n 3- }" } else { "" };
+        assert_eq!(
+            out,
+            format!("## Query 1 [symbol] calc_score\n[definitions]\nsrc/core.rs\n 1: pub fn calc_score(x: u32) -> u32 {{{whole}\n[exports/imports]\nsrc/main.rs\n 1: use crate::core::calc_score;\n[usages]\nsrc/main.rs\n 5:     println!(\"{{}}\", calc_score(2));\n[tests/comments]\nsrc/main.rs\n 4:     // calc_score doubles\ntests/score.rs\n 3:     assert_eq!(calc_score(2), 4);")
+        );
+        // Case-insensitive on request only.
+        assert!(call(dir.path(), json!([{"type": "symbol", "pattern": "CALC_SCORE"}])).ends_with("(no matches)"));
+        assert!(call(dir.path(), json!([{"type": "symbol", "pattern": "CALC_SCORE", "caseSensitive": false}])).contains("[definitions]"));
+        // A symbol query is not a plain content query: no tip.
+        assert!(!run(json!({"cwd": dir.path(), "queries": [{"type": "symbol", "pattern": "calc_score"}]})).unwrap().contains("Tip:"));
+    }
+
+    #[test]
+    fn symbol_matches_whole_identifiers_only() {
+        let dir = tree(&[("a.rs", "fn f() { calc_score(); scores(); }\n"), ("b.rs", "let score = 1;\n")]);
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "score"}]));
+        assert!(!out.contains("a.rs") && out.contains("b.rs"), "{out}");
+    }
+
+    #[test]
+    fn symbol_finds_definitions_in_other_languages() {
+        let dir = tree(&[
+            ("m.py", "def advance(x):\n    return x\n"),
+            ("m.go", "package m\n\nfunc advance(x int) int {\n\treturn x\n}\n"),
+            ("m.js", "function advance(x) {\n  return x;\n}\n"),
+            ("m.java", "class M {\n    public static int advance(int x) {\n        return x;\n    }\n}\n"),
+            ("use.py", "advance(1)\n"),
+        ]);
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "advance"}]));
+        let defs = out.split("[usages]").next().unwrap();
+        for l in ["def advance(x):", "func advance(x int) int {", "function advance(x) {", "public static int advance(int x) {"] {
+            assert!(defs.contains(l), "{l} not under definitions:\n{out}");
+        }
+        assert!(out.contains("[usages]\nuse.py\n 1: advance(1)"), "{out}");
+    }
+
+    #[test]
+    fn symbol_classifier_regexes() {
+        let c = Classifier::new("calc", false).unwrap();
+        let g = |p: &str, l: &str| c.group(p, l, 1, &[]).0;
+        for l in ["import { calc } from './x'", "export { calc }", "from m import calc", "pub use a::calc;", "const c = require('calc')", "module.exports = calc", "#include \"calc\""] {
+            assert_eq!(g("a.x", l), 1, "{l}");
+        }
+        for l in ["export async function calc(a) {", "const calc = (a) => a", "def calc(x):", "func (s *S) calc() {", "pub(crate) fn calc() {", "class calc {", "calc(a, b) {"] {
+            assert_eq!(g("a.x", l), 0, "{l}");
+        }
+        assert_eq!(g("a.cpp", "int calc(int a) {"), 0);
+        assert_eq!(g("a.cpp", "return calc(a);"), 2);
+        assert_eq!(g("a.x", "if (calc == calc) x"), 2);
+        assert_eq!(g("a.x", "const x = calc == 1"), 2);
+        for (p, l) in [("a.x", "# calc"), ("a.x", "// calc"), ("src/a.test.ts", "calc()"), ("pkg/a_test.go", "calc()"), ("test_a.py", "calc()"), ("spec/a.rb", "calc")] {
+            assert_eq!(g(p, l), TESTS, "{p}: {l}");
+        }
+        assert_eq!(g("a.rs", "#[cfg(calc)]"), 2);
+    }
+
+    #[test]
+    fn symbol_blank_pattern_is_an_error() {
+        let dir = rust_tree();
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "   "}, {"type": "nope", "pattern": "x"}]));
+        assert!(out.contains("Error: a symbol pattern must be an identifier"), "{out}");
+        assert!(out.contains("(text, regex, glob, fuzzy, git, symbol)"), "{out}");
+    }
+
+    #[test]
+    fn symbol_prints_short_definitions_whole_and_long_ones_by_range() {
+        if !cfg!(feature = "lang-rust") {
+            return;
+        }
+        let body = |n: usize| (2..n).map(|i| format!("    let v{i} = {i};\n")).collect::<String>();
+        let dir = tree(&[("a.rs", &format!("fn short_one() {{\n{}}}\nfn long_one() {{\n{}}}\n", body(20), body(200)))]);
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "short_one"}]));
+        assert_eq!(out.lines().filter(|l| l.starts_with(' ')).count(), 20, "{out}");
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "long_one"}]));
+        assert_eq!(out, "## Query 1 [symbol] long_one\n[definitions]\na.rs\n L21-220\n 21: fn long_one() {");
+    }
+
+    #[test]
+    fn symbol_cap_counts_what_it_left_out() {
+        let dir = tree(&[
+            ("a.py", "def calc():\n    pass\n"),
+            ("b.py", "def calc():\n    pass\n"),
+            ("use.py", &"print(calc())\n".repeat(50)),
+            ("tests/t.py", &"assert calc()\n".repeat(30)),
+        ]);
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "calc", "maxResults": 40}]));
+        assert_eq!(out.matches("def calc():").count(), 2, "{out}");
+        assert_eq!(out.matches(": print(calc())").count(), 38, "{out}");
+        assert!(!out.contains("tests/"), "{out}");
+        assert!(out.ends_with("\n... [42 hits left out, 30 of them in tests and comments; raise maxResults or narrow path]"), "{out}");
+        // Default cap 40 too; and the result takes its share of a tight budget.
+        assert_eq!(call(dir.path(), json!([{"type": "symbol", "pattern": "calc"}])), out);
+        let out = run(json!({"cwd": dir.path(), "queries": [{"type": "symbol", "pattern": "calc"}, {"type": "text", "pattern": "pass"}], "maxChars": 600})).unwrap();
+        assert!(out.len() <= 600 && out.contains("42 hits left out"), "{out}");
+    }
+
+    #[test]
+    fn git_tree_revision_and_object_reads() {
+        for ok in [
+            "ls-tree -r --name-only HEAD -- src/", "ls-tree HEAD", "cat-file -p HEAD:Cargo.toml", "cat-file -t HEAD", "cat-file -s HEAD",
+            "cat-file -e HEAD", "cat-file --allow-unknown-type -t HEAD", "cat-file --use-mailmap -p HEAD", "cat-file --no-use-mailmap -p HEAD",
+            "cat-file --mailmap -p HEAD", "cat-file --no-mailmap -p HEAD", "cat-file -p -- --batch", "rev-list -- --stdin",
+        ] {
+            assert!(git_args(ok).is_ok(), "should accept `{ok}`: {:?}", git_args(ok));
+        }
+        assert_eq!(git_args("rev-list --count HEAD").unwrap(), ["rev-list", "--no-ext-diff", "--no-textconv", "--count", "HEAD"]);
+        assert_eq!(git_args("cat-file -p HEAD:a").unwrap(), ["cat-file", "-p", "HEAD:a"]);
+        for bad in ["ls-tree --output=x HEAD", "rev-list --stdin", "rev-list --std", "rev-list --count --stdin HEAD", "rev-list --ext-diff HEAD", "cat-file --textconv HEAD:a", "cat-file --textc HEAD:a", "cat-file -c x HEAD"] {
+            assert!(git_args(bad).is_err(), "should reject `{bad}`: {:?}", git_args(bad));
+        }
+        for bad in ["--batch", "--batch-check", "--batch-all-objects", "--batch-command", "--filters", "--path=a", "--t", "--allow-unknown", "-P", "-tp", "--buffer"] {
+            let e = git_args(&format!("cat-file {bad} HEAD:a.txt")).unwrap_err();
+            assert!(e.contains(&format!("`{bad}`")), "{bad}: {e}");
+        }
+        assert!(git_args("rev-list --stdin").unwrap_err().contains("`--stdin`"));
+    }
+
+    #[test]
+    fn git_tree_revision_and_object_reads_run() {
+        let dir = tree(&[("Cargo.toml", "[package]\nname = \"x\"\n"), ("src/a.rs", "fn a() {}\n")]);
+        let git = |a: &[&str]| std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(a).current_dir(dir.path()).output().unwrap();
+        if !git(&["init", "-q"]).status.success() {
+            return; // no git on this machine
+        }
+        git(&["add", "."]);
+        assert!(git(&["commit", "-qm", "x"]).status.success());
+        let out = call(dir.path(), json!([
+            {"type": "git", "pattern": "ls-tree -r --name-only HEAD -- src/"},
+            {"type": "git", "pattern": "rev-list --count HEAD"},
+            {"type": "git", "pattern": "cat-file -p HEAD:Cargo.toml"},
+        ]));
+        let s: Vec<&str> = out.split("\n\n").collect();
+        assert!(s[0].ends_with("\nsrc/a.rs"), "{out}");
+        assert!(s[1].ends_with("\n1"), "{out}");
+        assert!(s[2].ends_with("[package]\nname = \"x\""), "{out}");
     }
 }
 

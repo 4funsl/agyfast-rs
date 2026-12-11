@@ -100,6 +100,24 @@ fn first_diff(lines: &[&str], tl: &[&str], at: usize) -> usize {
     (0..tl.len()).find(|&k| lines.get(at + k) != tl.get(k)).unwrap_or(0)
 }
 
+/// Why a file line and the target line differ in whitespace only; empty when no known reason applies.
+fn ws_reason(file: &str, target: &str) -> String {
+    let lead = |l: &str| l[..l.len() - l.trim_start().len()].to_string();
+    let (fl, tl) = (lead(file), lead(target));
+    let mut why = Vec::new();
+    if fl.contains('\t') && !tl.is_empty() && !tl.contains('\t') {
+        why.push("file uses tabs, target used spaces");
+    } else if tl.contains('\t') && !fl.is_empty() && !fl.contains('\t') {
+        why.push("file uses spaces, target used tabs");
+    } else if fl != tl && fl.len() != tl.len() {
+        why.push("indentation width differs");
+    }
+    if file[file.trim_end().len()..] != target[target.trim_end().len()..] {
+        why.push("trailing whitespace differs");
+    }
+    why.join("; ")
+}
+
 /// Where the agent probably meant: whitespace-insensitive match first, then the
 /// most distinctive target line found verbatim (trimmed) in the file.
 fn closest(content: &str, target: &str) -> String {
@@ -118,8 +136,10 @@ fn closest(content: &str, target: &str) -> String {
         if let Some(pos) = squashed.find(&want) {
             let i = sq_starts.partition_point(|&s| s <= pos).saturating_sub(1);
             let k = first_diff(&lines, &tl, i);
+            let why = ws_reason(lines.get(i + k).unwrap_or(&""), tl.get(k).unwrap_or(&""));
+            let why = if why.is_empty() { why } else { format!("{why}; ") };
             return format!(
-                " Whitespace-insensitive match at line {}, first difference at line {} (fix indentation/spacing):{}",
+                " Whitespace-insensitive match at line {}, first difference at line {} ({why}fix indentation/spacing):{}",
                 i + 1,
                 i + k + 1,
                 snippet(&lines, i + k.saturating_sub(1), tl.len() - k.saturating_sub(1))
@@ -671,7 +691,7 @@ mod tests {
         assert!(moved.contains("- d.ts: updated (1 hunk), lines +0; hunk #1 matched at L7, outside the given lines"), "{moved}");
         assert!(read(&d, "d.ts").contains("const f7 = 70;\n"));
         let ws = one(json!({"target": "function target() {\n    const answer = 42;", "replacement": "x"}));
-        assert!(ws.contains("Whitespace-insensitive match at line 86, first difference at line 87 (fix indentation/spacing):") && ws.contains("87:   const answer = 42;"), "{ws}");
+        assert!(ws.contains("Whitespace-insensitive match at line 86, first difference at line 87 (indentation width differs; fix indentation/spacing):") && ws.contains("87:   const answer = 42;"), "{ws}");
         let near = one(json!({"target": "function target() {\n  const answer = 41;\n  return answer;", "replacement": "x"}));
         assert!(near.contains("Closest match near line 86, first difference at line 87:") && near.contains("86: function target() {"), "{near}");
         assert!(near.len() < 600, "{near}");
@@ -695,11 +715,34 @@ mod tests {
         let mut indented = body.clone();
         indented[19] = format!("    {}", indented[19].trim_start());
         let e = one("t.js", json!({"target": indented.join("\n"), "replacement": "x"}));
-        assert!(e.contains("Whitespace-insensitive match at line 52, first difference at line 71 (fix indentation/spacing):"), "{e}");
+        assert!(e.contains("Whitespace-insensitive match at line 52, first difference at line 71 (indentation width differs; fix indentation/spacing):"), "{e}");
         assert!(e.contains("70:   let value_19") && e.contains("75:   let value_24") && !e.contains("52:"), "{e}");
         let past: Vec<String> = (1..=11).map(|i| format!("line{i}")).collect();
         let e = one("e.txt", json!({"target": past.join("\n"), "replacement": "x"}));
         assert!(e.contains("Closest match near line 1, first difference at line 9:") && e.ends_with("8: line8"), "{e}");
+    }
+
+    #[test]
+    fn whitespace_hint_names_the_reason() {
+        let d = setup(&[
+            ("t.go", "func main() {\n\tx := 1\n\ty := 2\n}\n"),
+            ("s.py", "def f():\n    x = 1\n    y = 2\n"),
+            ("w.py", "a = 1\nb = 2\nc = 3\n"),
+        ]);
+        let one = |path: &str, t: &str| edit(&d, json!({"edits": [{"path": path, "hunks": [{"target": t, "replacement": "x"}]}]})).unwrap_err();
+        let e = one("t.go", "func main() {\n    x := 1\n    y := 2");
+        assert!(e.contains(" Whitespace-insensitive match at line 1, first difference at line 2 (file uses tabs, target used spaces; fix indentation/spacing):"), "{e}");
+        assert!(e.contains("\n    2: \tx := 1"), "{e}");
+        let e = one("s.py", "def f():\n\tx = 1\n\ty = 2");
+        assert!(e.contains("first difference at line 2 (file uses spaces, target used tabs; fix indentation/spacing):"), "{e}");
+        let e = one("s.py", "def f():\n  x = 1\n  y = 2");
+        assert!(e.contains("first difference at line 2 (indentation width differs; fix indentation/spacing):"), "{e}");
+        let e = one("w.py", "a = 1\nb = 2  \nc = 3");
+        assert!(e.contains("first difference at line 2 (trailing whitespace differs; fix indentation/spacing):"), "{e}");
+        assert!(e.contains("\n    2: b = 2"), "{e}");
+        let e = one("w.py", "a = 1\nb  =  2\nc = 3");
+        assert!(e.contains("first difference at line 2 (fix indentation/spacing):"), "{e}");
+        assert_eq!(ws_reason("\tx  ", "    x"), "file uses tabs, target used spaces; trailing whitespace differs");
     }
 
     #[test]

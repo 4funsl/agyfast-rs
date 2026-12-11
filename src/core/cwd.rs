@@ -88,9 +88,34 @@ fn is_plugin_root(dir: &Path) -> bool {
     is_plugin_root_with(dir, std::env::var_os("PLUGIN_ROOT"))
 }
 
+/// User home from `HOME`, then `USERPROFILE`; unset, empty and relative values are ignored.
+fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(|p| p.is_absolute()).map(|p| {
+        p.canonicalize().map(simplify).unwrap_or(p)
+    })
+}
+
+/// Case-fold for comparison where the file system is case-insensitive by default (macOS, Windows).
+fn fold(p: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) { p.to_string_lossy().to_lowercase().into() } else { p.to_path_buf() }
+}
+
+/// What an implicit process directory is when it cannot be a workspace: the filesystem root, the home directory or a strict ancestor of it.
+fn non_workspace(dir: &Path, home: Option<&Path>) -> Option<&'static str> {
+    if dir.parent().is_none() {
+        return Some("the filesystem root");
+    }
+    let (dir, home) = (fold(dir), fold(home?));
+    if dir == home {
+        Some("the home directory")
+    } else {
+        home.starts_with(&dir).then_some("an ancestor of the home directory")
+    }
+}
+
 /// Resolve the directory a tool call works in. An explicit `cwd` must be an
 /// existing directory; without one the process cwd is used unless it is the
-/// plugin's own install directory.
+/// plugin's own install directory, the home directory, an ancestor of it or the root.
 pub fn resolve(cwd: Option<&str>) -> Result<PathBuf, String> {
     match cwd.map(str::trim).filter(|s| !s.is_empty()) {
         Some(given) => PathBuf::from(given)
@@ -107,6 +132,12 @@ pub fn resolve(cwd: Option<&str>) -> Result<PathBuf, String> {
             if is_plugin_root(&dir) {
                 return Err(format!(
                     "Error: no cwd given and the process runs inside the plugin directory ({}). Pass an explicit absolute `cwd` (the workspace root).",
+                    dir.display()
+                ));
+            }
+            if let Some(place) = non_workspace(&dir, home_dir().as_deref()) {
+                return Err(format!(
+                    "Error: no cwd given and the process runs in {place} ({}), which is not a workspace. Pass an explicit absolute `cwd` (the workspace root).",
                     dir.display()
                 ));
             }
@@ -135,6 +166,54 @@ mod tests {
         assert!(!is_plugin_root_with(&resolved, None));
         assert!(is_plugin_root_with(&resolved, Some(env_only.as_os_str().to_os_string())));
         let _ = std::fs::remove_dir_all(&env_only);
+    }
+
+    #[test]
+    fn implicit_home_ancestor_and_root_are_not_workspaces() {
+        let home = Path::new(if cfg!(windows) { r"C:\Users\dev" } else { "/Users/dev" });
+        let at = |d: &str| non_workspace(Path::new(d), Some(home));
+        let (users, project, root) = if cfg!(windows) {
+            (r"C:\Users", r"C:\Users\dev\project", r"C:\")
+        } else {
+            ("/Users", "/Users/dev/project", "/")
+        };
+        assert_eq!(non_workspace(home, Some(home)), Some("the home directory"));
+        assert_eq!(at(users), Some("an ancestor of the home directory"));
+        assert_eq!(at(root), Some("the filesystem root"));
+        assert_eq!(at(project), None);
+        assert_eq!(at(&format!("{}x", home.display())), None);
+        assert_eq!(non_workspace(Path::new(root), None), Some("the filesystem root"));
+        assert_eq!(non_workspace(home, None), None);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn home_comparison_ignores_case_here() {
+        let home = Path::new(if cfg!(windows) { r"C:\Users\Dev" } else { "/Users/Dev" });
+        let (same, up) = if cfg!(windows) { (r"c:\users\dev", r"c:\USERS") } else { ("/users/dev", "/USERS") };
+        assert_eq!(non_workspace(Path::new(same), Some(home)), Some("the home directory"));
+        assert_eq!(non_workspace(Path::new(up), Some(home)), Some("an ancestor of the home directory"));
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn home_comparison_is_exact_here() {
+        assert_eq!(non_workspace(Path::new("/users/dev"), Some(Path::new("/Users/Dev"))), None);
+    }
+
+    #[test]
+    fn explicit_home_and_root_are_accepted() {
+        let home = home_dir().unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap());
+        assert_eq!(resolve(home.to_str()).unwrap(), simplify(home.canonicalize().unwrap()));
+        let root = std::env::current_dir().unwrap().ancestors().last().unwrap().to_path_buf();
+        assert_eq!(resolve(root.to_str()).unwrap(), simplify(root.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn implicit_cwd_below_home_still_resolves() {
+        // cargo runs tests inside the repository, which is below home
+        assert!(resolve(None).is_ok());
+        assert!(resolve(Some("  ")).is_ok());
     }
 
     #[test]
