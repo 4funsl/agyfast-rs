@@ -34,7 +34,10 @@ struct Edit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Hunk {
+    // The spellings other edit tools use; a hunk with two of one field is a serde `duplicate field` error.
+    #[serde(alias = "oldText", alias = "old_string")]
     target: String,
+    #[serde(alias = "newText", alias = "new_string")]
     replacement: String,
     start_line: Option<usize>,
     end_line: Option<usize>,
@@ -184,8 +187,14 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
             errors.push(err("replacement equals target (no-op)".into()));
             continue;
         }
+        // A startLine past the end is a stale number, not bad input: search the whole file before giving up.
+        let mut past_end = None;
         let (ws, we) = match window(&starts, normalized.len(), h.start_line, h.end_line) {
             Ok(w) => w,
+            Err(m) if m.contains("is past the end of the file") => {
+                past_end = Some(m);
+                (normalized.len(), normalized.len())
+            }
             Err(m) => {
                 errors.push(err(m));
                 continue;
@@ -214,6 +223,10 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
                     spans.push(span(o));
                     continue;
                 }
+                if let Some(m) = past_end {
+                    errors.push(err(m));
+                    continue;
+                }
                 let outside: Vec<String> = all.iter().map(|&o| line_range(&starts, o, t.len())).collect();
                 let hint = if outside.is_empty() {
                     closest(&normalized, &t)
@@ -226,7 +239,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
             n if n > 1 && !h.replace_all => {
                 let at: Vec<String> = found.iter().take(10).map(|&o| line_of(&starts, o).to_string()).collect();
                 errors.push(err(format!(
-                    "target matched {n} times (lines: {}). Add startLine/endLine, more context, or replaceAll: true.",
+                    "target matched {n} times (lines: {}). Narrow startLine/endLine or add surrounding lines; use replaceAll: true only if every match should change.",
                     at.join(", ")
                 )));
             }
@@ -236,7 +249,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
     spans.sort_by_key(|s| (s.0, s.1));
     for w in spans.windows(2) {
         if w[1].0 < w[0].1 {
-            errors.push(format!("{display}: hunk #{} and hunk #{} overlap near line {}", w[0].3 + 1, w[1].3 + 1, line_of(&starts, w[1].4)));
+            errors.push(format!("{display}: hunk #{} and hunk #{} overlap near line {}. Combine them into one hunk.", w[0].3 + 1, w[1].3 + 1, line_of(&starts, w[1].4)));
         }
     }
     if !errors.is_empty() {
@@ -263,7 +276,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
 fn plan(job: &Job, cwd: &Path) -> Result<Plan, String> {
     let d = &job.display;
     if !job.path.starts_with(cwd) {
-        return Err(format!("{d}: outside the working directory, refusing to write"));
+        return Err(format!("{d}: outside the working directory, refusing to write. Pass the project's directory as cwd."));
     }
     let creates = job.entries.iter().filter(|e| e.create.is_some()).count();
     if creates > 0 && job.entries.len() > 1 {
@@ -466,6 +479,8 @@ fn commit<'a>(plans: &'a [Plan], best_effort: bool, failed: &mut Vec<String>) ->
 
 pub fn run(args: Value) -> Result<String, String> {
     let a: Args = serde_json::from_value(args).map_err(|e| format!("Error: invalid edit arguments (0 files modified): {e}"))?;
+    // A blank verify is no verify, for the run and for the "skipped" note alike.
+    let verify = a.verify.as_deref().filter(|c| !c.trim().is_empty());
     if !(1..=50).contains(&a.edits.len()) {
         return Err(format!("Error: `edits` must list 1-50 files, got {} (0 files modified)", a.edits.len()));
     }
@@ -530,12 +545,15 @@ pub fn run(args: Value) -> Result<String, String> {
                 lines.join("\n")
             )
         };
-        let tail = if a.verify.is_some() { "\nVerify skipped: not every file was applied." } else { "" };
+        let tail = format!(
+            "\nRetry only the files under \"Not written\"; the written files are done.{}",
+            if verify.is_some() { "\nVerify skipped: not every file was applied." } else { "" }
+        );
         let rest = bullets("Not written:", &failed, budget::CAP.saturating_sub(head.len() + tail.len() + 1));
         return Ok(format!("{head}\n{rest}{tail}"));
     }
     let report = format!("Applied edits to {} file(s):\n{}", written.len(), lines.join("\n"));
-    let Some(cmd) = a.verify.as_deref().filter(|c| !c.trim().is_empty()) else {
+    let Some(cmd) = verify else {
         return Ok(report);
     };
     let max = budget::limit(a.max_verify_chars, 300).min(7500);
@@ -564,6 +582,39 @@ mod tests {
 
     fn read(dir: &tempfile::TempDir, name: &str) -> String {
         fs::read_to_string(dir.path().join(name)).unwrap()
+    }
+
+    #[test]
+    fn hunk_fields_accept_common_spellings_once() {
+        let d = setup(&[("e.txt", "one\ntwo\n")]);
+        let one = |hunk: Value| edit(&d, json!({"edits": [{"path": "e.txt", "hunks": [hunk]}]}));
+        one(json!({"old_string": "one", "new_string": "ONE"})).unwrap();
+        one(json!({"oldText": "two", "newText": "TWO"})).unwrap();
+        assert_eq!(read(&d, "e.txt"), "ONE\nTWO\n");
+        let both = one(json!({"target": "ONE", "old_string": "ONE", "replacement": "x"})).unwrap_err();
+        assert!(both.contains("invalid edit arguments (0 files modified)") && both.contains("duplicate field"), "{both}");
+        assert_eq!(read(&d, "e.txt"), "ONE\nTWO\n");
+    }
+
+    #[test]
+    fn stale_start_line_past_the_end_and_next_step_messages() {
+        let d = setup(&[("e.txt", "one\ntwo\n"), ("o.txt", "a\nb\nc\n")]);
+        let one = |path: &str, hunks: Value| edit(&d, json!({"edits": [{"path": path, "hunks": hunks}]}));
+        let moved = one("e.txt", json!([{"target": "two", "replacement": "TWO", "startLine": 10, "endLine": 12}])).unwrap();
+        assert!(moved.contains("hunk #1 matched at L2, outside the given lines"), "{moved}");
+        assert_eq!(read(&d, "e.txt"), "one\nTWO\n");
+        let gone = one("e.txt", json!([{"target": "three", "replacement": "x", "startLine": 10}])).unwrap_err();
+        assert!(gone.contains("startLine 10 is past the end of the file (2 lines)") && gone.contains("0 files modified"), "{gone}");
+        // Malformed ranges stay errors even for a unique target.
+        assert!(one("e.txt", json!([{"target": "one", "replacement": "x", "startLine": 0}])).unwrap_err().contains("1-based"));
+        assert!(one("e.txt", json!([{"target": "one", "replacement": "x", "startLine": 2, "endLine": 1}])).unwrap_err().contains("startLine 2 > endLine 1"));
+        let overlap = one("o.txt", json!([{"target": "a\nb", "replacement": "x"}, {"target": "b\nc", "replacement": "y"}])).unwrap_err();
+        assert!(overlap.contains("hunk #1 and hunk #2 overlap near line 2. Combine them into one hunk."), "{overlap}");
+        let many = edit(&setup(&[("a.rs", DUP)]), json!({"edits": [{"path": "a.rs", "hunks": [{"target": "return value;", "replacement": "x"}]}]})).unwrap_err();
+        assert!(many.contains("target matched 2 times (lines: 2, 5). Narrow startLine/endLine or add surrounding lines; use replaceAll: true only if every match should change."), "{many}");
+        let outside = edit(&d, json!({"edits": [{"path": "../other/x.txt", "create": "x"}]})).unwrap_err();
+        assert!(outside.contains("outside the working directory, refusing to write. Pass the project's directory as cwd."), "{outside}");
+        assert!(!d.path().parent().unwrap().join("other/x.txt").exists());
     }
 
     const DUP: &str = "fn one() {\n  return value;\n}\nfn two() {\n  return value;\n}\n";
@@ -679,7 +730,12 @@ mod tests {
         let partial = edit(&d, json!({"edits": edits, "bestEffort": true, "verify": "true"})).unwrap();
         assert!(partial.contains("1/2 file(s) written") && partial.contains("- good.txt: updated"), "{partial}");
         assert!(partial.contains("Not written:\n- bad.txt hunk #1") && partial.contains("Verify skipped"), "{partial}");
+        assert!(partial.contains("Retry only the files under \"Not written\"; the written files are done."), "{partial}");
         assert_eq!((read(&d, "good.txt").as_str(), read(&d, "bad.txt").as_str()), ("GOOD\n", "bad\n"));
+        // A blank verify is no verify: nothing was skipped.
+        fs::write(d.path().join("good.txt"), "good\n").unwrap();
+        let blank = edit(&d, json!({"edits": edits, "bestEffort": true, "verify": "  "})).unwrap();
+        assert!(blank.contains("1/2 file(s) written") && !blank.contains("Verify"), "{blank}");
     }
 
     #[test]

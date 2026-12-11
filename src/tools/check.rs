@@ -532,7 +532,8 @@ fn spawn_and_wait(command: &str, dir: &Path, timeout: Duration) -> std::io::Resu
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file.try_clone()?);
-    for (k, v) in [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")] {
+    // CI=1 keeps test runners out of watch mode; `CI= cmd` clears it for one command.
+    for (k, v) in [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never"), ("CI", "1")] {
         if std::env::var_os(k).is_none() {
             cmd.env(k, v);
         }
@@ -2122,6 +2123,17 @@ error: test failed, to rerun pass `--bin demo`"##;
             compress_lint(tsc),
             "D:\\repo\\src\\a.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\nFound 1 error."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_see_ci_unless_it_is_already_set() {
+        // CI runners set CI themselves; then the inherited value must pass through.
+        let want = std::env::var("CI").unwrap_or_else(|_| "1".into());
+        let dir = tmp();
+        assert!(execute(r#"echo "CI=[$CI]""#, dir.path(), 10).out.contains(&format!("CI=[{want}]")));
+        assert!(execute(r#"CI= sh -c 'echo "CI=[$CI]"'"#, dir.path(), 10).out.contains("CI=[]"));
+        assert!(verify(r#"test "$CI" = "$WANT""#.replace("$WANT", &want).as_str(), dir.path(), 10, 500).contains("PASS"));
     }
 
     #[test]

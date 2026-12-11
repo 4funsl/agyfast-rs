@@ -100,10 +100,10 @@ spills to disk and no single result crowds out the rest.
 
 | Tool | One call does | Notable |
 | :--- | :--- | :--- |
-| **`search`** | 1–20 text, regex, glob, fuzzy-path or read-only `git` queries, concurrently | Source files before docs; `definition: true` returns each hit with its enclosing function or type |
+| **`search`** | 1–20 text, regex, glob, fuzzy-path or read-only `git` queries, concurrently | Source files before docs; `definition: true` returns each hit with its enclosing function or type; text and regex skip lockfiles, `*.min.*` and `*.map` unless the glob or a file path names them |
 | **`outline`** | Symbols and line ranges for up to 40 files; files of at most 60 lines come back whole | Rust, TypeScript/JavaScript, Python, Go, JSON/TOML/YAML, Markdown; `file#Name` returns that definition's source |
 | **`edit`** | Exact-match edits or new files across up to 50 files, then an optional `verify` command | Atomic and file-locked; a target that matches more than once is rejected, never applied to every match |
-| **`check`** | 1–12 build, test or lint commands concurrently, with timeouts | Output compressed to errors and a summary; `&&` chains run in order |
+| **`check`** | 1–12 build, test or lint commands concurrently, with timeouts | Output compressed to errors and a summary; `&&` chains run in order; `CI=1` is set when unset (`CI= cmd` clears it) |
 
 In Antigravity they appear as `mcp_agyfast-rs_code_search` and so on. Releases up to 0.1.3 published them as
 `batch_search`, `quick_outline`, `apply_edits` and `run_checks`; those names still work.

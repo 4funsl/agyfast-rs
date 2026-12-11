@@ -165,11 +165,11 @@ fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, Str
         "git" => run_git(&q.pattern, if root.is_file() { root.parent().unwrap_or(base) } else { &root }).map(Body::Text),
         "glob" => {
             let m = path_glob(&q.pattern)?;
-            let files: Vec<_> = walk(&root, q, !dotty(&q.pattern), unreadable)?.into_iter().filter(|f| m(&root, f)).collect();
+            let files: Vec<_> = walk(&root, q, !dotty(&q.pattern), unreadable, None)?.into_iter().filter(|f| m(&root, f)).collect();
             Ok(list(&files, base, q.max_results.unwrap_or(80)))
         }
         "fuzzy" => {
-            let mut scored: Vec<(i64, String)> = walk(&root, q, !dotty(&q.pattern), unreadable)?
+            let mut scored: Vec<(i64, String)> = walk(&root, q, !dotty(&q.pattern), unreadable, None)?
                 .iter()
                 .map(|f| rel(base, f))
                 .filter_map(|p| Some((fuzzy_score(&q.pattern, &p)?, p)))
@@ -183,6 +183,23 @@ fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, Str
         }
         "text" | "regex" => search(q, &root, base, unreadable),
         other => Err(format!("unknown query type `{other}` (text, regex, glob, fuzzy, git)")),
+    }
+}
+
+const LOCKFILES: &[&str] = &[
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "cargo.lock", "uv.lock", "poetry.lock",
+    "composer.lock", "gemfile.lock", "podfile.lock",
+];
+
+/// For a lockfile, minified bundle or source map: the text a `glob` must contain to search it anyway.
+fn generated(f: &Path) -> Option<&'static str> {
+    let name = f.file_name()?.to_str()?.to_lowercase();
+    if LOCKFILES.contains(&name.as_str()) {
+        Some("lock")
+    } else if [".min.js", ".min.css", ".min.mjs", ".min.cjs"].iter().any(|s| name.ends_with(s)) {
+        Some(".min.")
+    } else {
+        name.ends_with(".map").then_some(".map")
     }
 }
 
@@ -248,7 +265,8 @@ fn file_types(ft: &str) -> Result<Types, String> {
 /// Files under `root` honouring .gitignore, the skip list, `glob` and `fileType`,
 /// sorted by path (or newest first with `sortBy: "mtime"`).
 /// Directories that cannot be read are added to `unreadable`.
-fn walk(root: &Path, q: &Query, hidden: bool, unreadable: &mut usize) -> Result<Vec<PathBuf>, String> {
+/// `noise` (text and regex queries) drops generated files the query does not name and counts them.
+fn walk(root: &Path, q: &Query, hidden: bool, unreadable: &mut usize, noise: Option<&mut usize>) -> Result<Vec<PathBuf>, String> {
     let glob = q.glob.as_deref().map(path_glob).transpose()?;
     let types = q.file_type.as_deref().map(file_types).transpose()?;
     let mut files: Vec<PathBuf> = WalkBuilder::new(root)
@@ -267,6 +285,15 @@ fn walk(root: &Path, q: &Query, hidden: bool, unreadable: &mut usize) -> Result<
         .filter(|f| glob.as_ref().is_none_or(|g| g(root, f)))
         .filter(|f| types.as_ref().is_none_or(|t| t.matched(f, false).is_whitelist()))
         .collect();
+    // A `path` that is one file was asked for by name.
+    if let Some(skipped) = noise.filter(|_| !root.is_file()) {
+        let named = q.glob.as_deref().unwrap_or("").to_lowercase();
+        files.retain(|f| {
+            let keep = generated(f).is_none_or(|kind| named.contains(kind));
+            *skipped += usize::from(!keep);
+            keep
+        });
+    }
     files.sort();
     if q.sort_by.as_deref() == Some("mtime") {
         files.sort_by_cached_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
@@ -360,7 +387,8 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
         mb.line_terminator(Some(b'\n'));
     }
     let matcher = mb.build(&q.pattern).map_err(|e| format!("invalid {} pattern: {e}", q.kind))?;
-    let files = walk(root, q, true, unreadable)?;
+    let mut skipped = 0;
+    let files = walk(root, q, true, unreadable, Some(&mut skipped))?;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let errors = AtomicUsize::new(0);
     let hits: Vec<(PathBuf, Collect)> = files
@@ -385,7 +413,10 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
         .collect();
     *unreadable += errors.into_inner();
     if hits.is_empty() {
-        return Ok(Body::Text("(no matches)".into()));
+        return Ok(Body::Text(match skipped {
+            0 => "(no matches)".into(),
+            n => format!("(no matches; {n} lockfile, minified or map file{} skipped: name one in glob or path to search it)", if n == 1 { "" } else { "s" }),
+        }));
     }
     if mode != "content" {
         let items = hits
@@ -858,6 +889,9 @@ fn git_args(pattern: &str) -> Result<Vec<String>, String> {
         let short_c = a.starts_with("-c");
         let grep_pager = sub == "grep" && a.starts_with('-') && !a.starts_with("--") && a.contains('O');
         let abbr = |f: &str| a.starts_with("--") && (name.starts_with(f) || (name.len() >= 3 && f.starts_with(name)));
+        if sub == "grep" && a.len() >= "--no-i".len() && "--no-index".starts_with(a.as_str()) {
+            return Err("`grep --no-index` searches untracked and ignored files; use a text query instead".into());
+        }
         if sub == "describe" && (abbr("--dirty") || abbr("--broken")) {
             return Err("`describe --dirty` and `--broken` inspect submodule worktrees, which can run their filters; use `status --short` instead".into());
         }
@@ -972,6 +1006,48 @@ mod tests {
         assert_eq!(split_args(r#"log -n 5 --format="%h %s""#).unwrap(), ["log", "-n", "5", "--format=%h %s"]);
         assert_eq!(split_args(r#"grep 'a b' "" x\ y"#).unwrap(), ["grep", "a b", "", "x y"]);
         assert!(split_args(r#"log "unterminated"#).is_err());
+    }
+
+    #[test]
+    fn text_and_regex_skip_generated_files_unless_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.rs", "Cargo.lock", "package-lock.json", "x.min.js", "x.js.map"] {
+            fs::write(dir.path().join(f), "needle\n").unwrap();
+        }
+        fs::write(dir.path().join("Gemfile.lock"), "only-here 1.0.200\n").unwrap();
+        let q = |query: Value| run(json!({"cwd": dir.path(), "queries": [query]})).unwrap();
+        let listed = |out: &str| ["a.rs", "Cargo.lock", "package-lock.json", "x.min.js", "x.js.map"].map(|f| out.lines().any(|l| l == f));
+        for kind in ["text", "regex"] {
+            assert_eq!(listed(&q(json!({"type": kind, "pattern": "needle"}))), [true, false, false, false, false], "{kind}");
+        }
+        assert_eq!(listed(&q(json!({"type": "glob", "pattern": "*"}))), [true; 5]);
+        assert_eq!(listed(&q(json!({"type": "text", "pattern": "needle", "glob": "Cargo.lock"}))), [false, true, false, false, false]);
+        assert_eq!(listed(&q(json!({"type": "text", "pattern": "needle", "glob": "*.lock"}))), [false, true, false, false, false]);
+        assert_eq!(listed(&q(json!({"type": "text", "pattern": "needle", "glob": "*.min.js"}))), [false, false, false, true, false]);
+        assert_eq!(listed(&q(json!({"type": "text", "pattern": "needle", "glob": "*.map"}))), [false, false, false, false, true]);
+        assert_eq!(listed(&q(json!({"type": "text", "pattern": "needle", "path": "x.min.js"}))), [false, false, false, true, false]);
+        // Nothing found, but files were skipped: say so. A hit elsewhere needs no note.
+        let empty = q(json!({"type": "text", "pattern": "1.0.200"}));
+        assert!(empty.contains("(no matches; 5 lockfile, minified or map files skipped: name one in glob or path to search it)"), "{empty}");
+        let one = q(json!({"type": "text", "pattern": "1.0.200", "glob": "*.lock"}));
+        assert!(one.lines().any(|l| l == "Gemfile.lock") && !one.contains("skipped"), "{one}");
+        assert!(!q(json!({"type": "text", "pattern": "needle"})).contains("skipped"));
+        fs::remove_file(dir.path().join("Gemfile.lock")).unwrap();
+        for f in ["Cargo.lock", "package-lock.json", "x.min.js"] {
+            fs::remove_file(dir.path().join(f)).unwrap();
+        }
+        assert!(q(json!({"type": "text", "pattern": "absent"})).contains("(no matches; 1 lockfile, minified or map file skipped:"));
+    }
+
+    #[test]
+    fn git_grep_outside_the_index_is_refused() {
+        for bad in ["grep --no-index x", "grep --no-ind x", "grep --no-i x", "grep -n --no-index x"] {
+            let e = git_args(bad).unwrap_err();
+            assert!(e.contains("--no-index") && e.contains("text query"), "{bad}: {e}");
+        }
+        for ok in ["grep --no-color x", "grep -n x", "grep --no-messages x"] {
+            assert!(git_args(ok).is_ok(), "should accept `{ok}`: {:?}", git_args(ok));
+        }
     }
 
     #[test]

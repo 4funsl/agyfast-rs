@@ -17,7 +17,7 @@ pub fn tools() -> Value {
     json!([
         tool(
             "search",
-            "1-20 searches concurrently in one call; honors .gitignore. Content hits carry `Lstart-end` enclosing-symbol ranges. For hits you will read or edit set `definition: true` instead of following up with `read_file`.",
+            "1-20 searches concurrently in one call; honors .gitignore; text and regex skip lockfiles, `*.min.*` and `*.map` unless `glob` or a file `path` names them. Content hits carry `Lstart-end` enclosing-symbol ranges. For hits you will read or edit set `definition: true` instead of following up with `read_file`.",
             &["queries"],
             json!({
                 "queries": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
@@ -76,7 +76,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "check",
-            "Run 1-12 non-interactive commands concurrently with timeouts; cargo, test-runner and linter output is compressed to errors and a summary. Use it for any build/test/lint command, even one; `&&` steps run in order.",
+            "Run 1-12 non-interactive commands concurrently with timeouts; cargo, test-runner and linter output is compressed to errors and a summary. Use it for any build/test/lint command, even one; `&&` steps run in order. CI=1 is set when unset (clear it with `CI= <command>`).",
             &["commands"],
             json!({
                 "commands": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
@@ -94,4 +94,15 @@ pub fn tools() -> Value {
             }),
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rules_forbid_solo_progress_turns_and_stay_small() {
+        // The host re-sends the rules on every turn.
+        let rules = include_str!("../../plugin/rules/AGENTS.md");
+        assert!(rules.contains("Never spend a turn on `update_steps` alone"));
+        assert!(rules.len() <= 3000, "{} bytes", rules.len());
+    }
 }
