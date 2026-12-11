@@ -81,7 +81,7 @@ fn schema_has_no_clamp_bounds_and_the_server_clamps_or_rejects_integers() {
         assert!(p["description"].as_str().unwrap().contains(range), "{f}: {p}");
     }
     assert!(field("search", "contextLines")["description"].as_str().unwrap().contains("definition: true"));
-    assert_eq!(field("edit", "startLine")["description"], "Strict 1-based range with endLine; the target must lie inside it. Omit unless the target matches more than once.");
+    assert_eq!(field("edit", "startLine")["description"], "1-based range with endLine that picks one of several matches; a target found once in the file is applied wherever it is. Omit unless the target matches more than once.");
     let list = tools.as_array().unwrap();
     let prop = |tool: &str, f: &str| list.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"][f].clone();
     assert_eq!((prop("search", "queries")["minItems"].clone(), prop("search", "queries")["maxItems"].clone()), (json!(1), json!(20)));

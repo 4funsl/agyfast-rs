@@ -101,7 +101,7 @@ spills to disk and no single result crowds out the rest.
 | Tool | One call does | Notable |
 | :--- | :--- | :--- |
 | **`search`** | 1–20 text, regex, glob, fuzzy-path or read-only `git` queries, concurrently | Source files before docs; `definition: true` returns each hit with its enclosing function or type |
-| **`outline`** | Symbols and line ranges for up to 40 files | Rust, TypeScript/JavaScript, Python, Go, JSON/TOML/YAML, Markdown; `file#Name` returns that definition's source |
+| **`outline`** | Symbols and line ranges for up to 40 files; files of at most 60 lines come back whole | Rust, TypeScript/JavaScript, Python, Go, JSON/TOML/YAML, Markdown; `file#Name` returns that definition's source |
 | **`edit`** | Exact-match edits or new files across up to 50 files, then an optional `verify` command | Atomic and file-locked; a target that matches more than once is rejected, never applied to every match |
 | **`check`** | 1–12 build, test or lint commands concurrently, with timeouts | Output compressed to errors and a summary; `&&` chains run in order |
 

@@ -172,6 +172,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
     let starts: Vec<_> = std::iter::once(0).chain(normalized.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let mut spans = Vec::new();
     let mut errors = Vec::new();
+    let mut moved = Vec::new();
     for (i, h) in hunks.iter().enumerate() {
         let (t, r) = if raw { (h.target.clone(), h.replacement.clone()) } else { (h.target.replace("\r\n", "\n"), h.replacement.replace("\r\n", "\n")) };
         let err = |m: String| format!("{display} hunk #{}: {m}", i + 1);
@@ -197,14 +198,27 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
             continue;
         }
         let ranged = h.start_line.is_some() || h.end_line.is_some();
+        let span = |o: usize| {
+            let (s, e) = (original(o), original(o + t.len()));
+            let line = line_of(&starts, o);
+            let line_end = starts.get(line).or_else(|| starts.get(line - 1));
+            let crlf = line_end.is_some_and(|&end| end > 0 && crs.binary_search(&(end - 1)).is_ok());
+            (s, e, if crlf { r.replace('\n', "\r\n") } else { r.clone() }, i, o)
+        };
         match found.len() {
             0 => {
-                let outside: Vec<String> =
-                    normalized.match_indices(&t).take(3).map(|(o, _)| line_range(&starts, o, t.len())).collect();
+                let all: Vec<usize> = normalized.match_indices(&t).take(3).map(|(o, _)| o).collect();
+                // Line numbers go stale after earlier edits; a target that occurs once in the file is unambiguous.
+                if ranged && !h.replace_all && let [o] = all[..] && normalized.rfind(&t) == Some(o) {
+                    moved.push(format!("hunk #{} matched at {}, outside the given lines", i + 1, line_range(&starts, o, t.len())));
+                    spans.push(span(o));
+                    continue;
+                }
+                let outside: Vec<String> = all.iter().map(|&o| line_range(&starts, o, t.len())).collect();
                 let hint = if outside.is_empty() {
                     closest(&normalized, &t)
                 } else {
-                    format!(" Exact match found outside range at {} (adjust or omit startLine/endLine).", outside.join(", "))
+                    format!(" Exact matches outside range at {} (adjust startLine/endLine).", outside.join(", "))
                 };
                 let within = if ranged { format!(" within lines {}-{}", line_of(&starts, ws), line_of(&starts, we.max(1) - 1)) } else { String::new() };
                 errors.push(err(format!("target not found{within}.{hint}")));
@@ -216,13 +230,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
                     at.join(", ")
                 )));
             }
-            _ => spans.extend(found.into_iter().map(|o| {
-                let (s, e) = (original(o), original(o + t.len()));
-                let line = line_of(&starts, o);
-                let line_end = starts.get(line).or_else(|| starts.get(line - 1));
-                let crlf = line_end.is_some_and(|&end| end > 0 && crs.binary_search(&(end - 1)).is_ok());
-                (s, e, if crlf { r.replace('\n', "\r\n") } else { r.clone() }, i, o)
-            })),
+            _ => spans.extend(found.into_iter().map(span)),
         }
     }
     spans.sort_by_key(|s| (s.0, s.1));
@@ -248,7 +256,7 @@ fn plan_hunks(display: &str, content: &str, hunks: &[&Hunk]) -> Result<(String, 
         "- {display}: updated ({n} hunk{}{reps}), lines {:+}",
         if n == 1 { "" } else { "s" },
         line_count(&out) - line_count(content)
-    );
+    ) + &moved.iter().map(|m| format!("; {m}")).collect::<String>();
     Ok((out, summary))
 }
 
@@ -605,8 +613,12 @@ mod tests {
         text.push_str("function target() {\n  const answer = 42;\n  return answer;\n}\n");
         let d = setup(&[("d.ts", &text)]);
         let one = |hunk: Value| edit(&d, json!({"edits": [{"path": "d.ts", "hunks": [hunk]}]})).unwrap_err();
-        let drift = one(json!({"target": "function target() {\n  const answer = 42;", "replacement": "x", "startLine": 1, "endLine": 40}));
-        assert!(drift.contains("within lines 1-40") && drift.contains("outside range at L86-L87"), "{drift}");
+        // Two matches, both outside the stale range: still an error. One match: applied, and reported.
+        let drift = one(json!({"target": "= 4", "replacement": "x", "startLine": 50, "endLine": 60}));
+        assert!(drift.contains("within lines 50-60") && drift.contains("outside range at L4, L40, L41"), "{drift}");
+        let moved = edit(&d, json!({"edits": [{"path": "d.ts", "hunks": [{"target": "const f7 = 7;", "replacement": "const f7 = 70;", "startLine": 1, "endLine": 3}]}]})).unwrap();
+        assert!(moved.contains("- d.ts: updated (1 hunk), lines +0; hunk #1 matched at L7, outside the given lines"), "{moved}");
+        assert!(read(&d, "d.ts").contains("const f7 = 70;\n"));
         let ws = one(json!({"target": "function target() {\n    const answer = 42;", "replacement": "x"}));
         assert!(ws.contains("Whitespace-insensitive match at line 86, first difference at line 87 (fix indentation/spacing):") && ws.contains("87:   const answer = 42;"), "{ws}");
         let near = one(json!({"target": "function target() {\n  const answer = 41;\n  return answer;", "replacement": "x"}));

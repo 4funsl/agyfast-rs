@@ -41,7 +41,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "outline",
-            "Symbols with line ranges for up to 40 files (Rust, TS/JS, Python, Go, JSON/TOML/YAML, Markdown headings). `file#Name[,Name]` returns those definitions' numbered source instead.",
+            "Symbols with line ranges for up to 40 files (Rust, TS/JS, Python, Go, JSON/TOML/YAML, Markdown headings). Files of at most 60 lines come back whole and numbered. `file#Name[,Name]` returns those definitions' numbered source instead.",
             &["paths"],
             json!({
                 "paths": {"type": "array", "minItems": 1, "maxItems": 40, "items": {"type": "string"}},
@@ -59,7 +59,7 @@ pub fn tools() -> Value {
                         "hunks": {"type": "array", "items": {"type": "object", "required": ["target", "replacement"], "properties": {
                             "target": {"type": "string", "description": "Exact text; must match once unless replaceAll."},
                             "replacement": {"type": "string"},
-                            "startLine": {"type": "integer", "description": "Strict 1-based range with endLine; the target must lie inside it. Omit unless the target matches more than once."},
+                            "startLine": {"type": "integer", "description": "1-based range with endLine that picks one of several matches; a target found once in the file is applied wherever it is. Omit unless the target matches more than once."},
                             "endLine": {"type": "integer"},
                             "replaceAll": {"type": "boolean"}
                         }}},

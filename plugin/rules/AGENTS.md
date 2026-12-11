@@ -1,12 +1,13 @@
 # agyfast-rs Tool Routing Rules
 
-`agyfast-rs_code` MCP tools batch work behind one remote check (~1.8s) and compress output; built-in `read_file` stays for reads (local, ~7ms, 46 KB/call vs MCP's 8.8 KB cap).
+`agyfast-rs_code` MCP tools batch work behind one remote check (~1.8s) and compress output; built-in `read_file` stays for single reads (local, ~7ms, 46 KB/call vs MCP's 8.8 KB cap).
 
 | Task | Tool |
 | :--- | :--- |
 | Unknown file >300 lines (10-40 files per call) | `outline`, then ranged `read_file` |
 | A definition you can name (fn, struct, impl, `tests` module), in any file >150 lines | `outline` with `file#Name[,Name]` (several files per call): its numbered source, not the whole file and not outline then `read_file` |
-| Small files, known line ranges | built-in `read_file`, parallel, <=200 lines each |
+| >=3 small files (fixtures, configs, short sources; <=60 lines each) | one `outline` with every path (up to 40): files that small come back whole and numbered, not one `read_file` each |
+| One small file, known line ranges | built-in `read_file`, parallel, <=200 lines each |
 | >=2 searches or read-only `git` queries | one `search`, per-query `path` |
 | >=2 edited blocks or files, or edit + check | `edit` (`bestEffort: true` for >=3 files) |
 | Any build/test/lint command (cargo, pytest, go test, tsc, eslint), even one | `check`, not native `run_command` |

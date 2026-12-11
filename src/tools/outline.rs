@@ -11,6 +11,8 @@ use std::path::Path;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SIG: usize = 160;
+const SMALL_LINES: usize = 60;
+const SMALL_BYTES: usize = 3000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,8 +43,32 @@ pub fn run(args: Value) -> Result<String, String> {
             None => jobs.push((p.clone(), Vec::new())),
         }
     }
-    let parts: Vec<String> = jobs.par_iter().map(|(p, names)| if names.is_empty() { outline_file(&dir.join(p), p) } else { definitions(&dir.join(p), p, names) }).collect();
-    Ok(budget::join_fair(&parts, budget::limit(args.max_chars, 1000)))
+    // (section, outline to fall back to when the section is a small file's whole text)
+    let mut parts: Vec<(String, Option<String>)> = jobs
+        .par_iter()
+        .map(|(p, names)| if names.is_empty() { small_or_outline(&dir.join(p), p) } else { (definitions(&dir.join(p), p, names), None) })
+        .collect();
+    let max = budget::limit(args.max_chars, 1000);
+    // Whole files are only useful unfolded: while the batch is over budget, the largest goes back to its outline.
+    while parts.iter().map(|p| p.0.len() + 2).sum::<usize>() > max
+        && let Some(big) = parts.iter_mut().filter(|p| p.1.is_some()).max_by_key(|p| p.0.len())
+    {
+        big.0 = big.1.take().unwrap_or_default();
+    }
+    let parts: Vec<String> = parts.into_iter().map(|p| p.0).collect();
+    Ok(budget::join_fair(&parts, max))
+}
+
+/// A file of at most `SMALL_LINES` lines and `SMALL_BYTES` bytes as its numbered text (reading it is
+/// cheaper than outlining it and reading it next), with its outline as the fallback; else the outline.
+fn small_or_outline(path: &Path, shown: &str) -> (String, Option<String>) {
+    match read_text(path) {
+        Ok(src) if !src.trim().is_empty() && src.len() <= SMALL_BYTES && src.lines().count() <= SMALL_LINES => {
+            let n = src.lines().count() as i64;
+            (slice_text(shown, &src, &[Ok((1, n))]), Some(outline_text(path, shown, &src)))
+        }
+        _ => (outline_file(path, shown), None),
+    }
 }
 
 /// File text for outlining or slicing; `Err` is a one-line reason to show inline.
@@ -498,11 +524,12 @@ mod tests {
         assert!(defs(&files, &["a.rs#Args::inner"]).starts_with("No definition named `Args::inner` in a.rs; outline follows:\n## a.rs (20 lines)\nL1 (1 import)"));
         assert!(defs(&files, &["a.rs#tests"]).contains("--- L16-20 ---\n16: #[cfg(test)]"));
         assert!(defs(&files, &["a.rs#one"]).contains("--- L18-19 ---\n18:     #[test]\n19:     fn one() {}"));
-        // Found and unknown names together, mixed with a plain path that still outlines unchanged.
+        // Found and unknown names together, mixed with a plain path: a file this small comes back whole.
         let out = defs(&files, &["a.rs#run,nope", "a.rs"]);
         let plain = format!("## a.rs (20 lines)\n{}", outline("rs", src));
-        assert_eq!(out, format!("## Slice: a.rs (20 lines)\n--- L9-9 ---\n9: fn run() {{}}\nNo definition named `nope` in a.rs; outline follows:\n{plain}\n\n{plain}"));
-        assert_eq!(defs(&files, &["a.rs"]), plain);
+        let whole = slice_text("a.rs", src, &[Ok((1, 20))]);
+        assert_eq!(out, format!("## Slice: a.rs (20 lines)\n--- L9-9 ---\n9: fn run() {{}}\nNo definition named `nope` in a.rs; outline follows:\n{plain}\n\n{whole}"));
+        assert_eq!(defs(&files, &["a.rs"]), whole);
     }
 
     #[cfg(feature = "lang-rust")]
@@ -540,6 +567,26 @@ mod tests {
         let stray = [("c.ts", "/* old:\nfunction legacy() {}\n*/\nfunction current() {}\n"), ("d.ts", "const a = 2\n  * 3;\nfunction f() {}\n")];
         assert!(defs(&stray, &["c.ts#current"]).contains("--- L4-4 ---\n4: function current() {}"));
         assert!(defs(&stray, &["d.ts#f"]).contains("--- L3-3 ---\n3: function f() {}"));
+    }
+
+    #[test]
+    fn small_files_come_back_whole_until_the_batch_is_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |n: &str, t: &str| std::fs::write(dir.path().join(n), t).unwrap();
+        w("a.lcov", "TN:x\nSF:a.rs\n");
+        w("big.md", &format!("# T\n{}", "text\n".repeat(60)));
+        w("empty.txt", "");
+        let out = run(serde_json::json!({"cwd": dir.path(), "paths": ["a.lcov", "big.md", "empty.txt"]})).unwrap();
+        assert!(out.contains("## Slice: a.lcov (2 lines)\n--- L1-2 ---\n1: TN:x\n2: SF:a.rs"), "{out}");
+        assert!(out.contains("## big.md (61 lines)\nL1-61 # T") && out.contains("## empty.txt (0 lines)"), "{out}");
+        // Five files of about 2.9 KB do not fit in 8,800 bytes: the largest fall back to outlines, none is folded.
+        let names: Vec<String> = (0..5).map(|i| format!("f{i}.txt")).collect();
+        for (i, n) in names.iter().enumerate() {
+            w(n, &format!("{}\n", "x".repeat(48 + i)).repeat(58));
+        }
+        let out = run(serde_json::json!({"cwd": dir.path(), "paths": names})).unwrap();
+        assert!(out.len() <= budget::CAP && !out.contains("[truncated"), "{}", out.len());
+        assert!(out.contains("## Slice: f0.txt (58 lines)") && out.contains("## f4.txt (58 lines)\n"), "{out}");
     }
 
     #[test]
