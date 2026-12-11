@@ -427,7 +427,9 @@ pub fn pre_bash_hook() {
 pub fn filter(command: &str, raw: &str) -> (String, bool) {
     let (k, out) = (kind(command), clean(raw));
     // A JSON build with no result line was killed or cut; `-q $X` builds without JSON print nothing on success.
-    let failed = failed(k, &out).map(|f| {
+    // Empty output of a quiet build is a text-mode success or a JSON build killed before its first record: no verdict.
+    let quiet_empty = k == Kind::Cargo && out.trim().is_empty() && words(command).iter().any(|(_, w)| matches!(*w, "-q" | "--quiet"));
+    let failed = failed(k, &out).filter(|_| !quiet_empty).map(|f| {
         f || (k == Kind::Cargo && inject_json(command).is_some() && !out.contains("Finished ")
             // a parsed record, not the text: a stream cut inside its last line has no result
             && !out.lines().any(|l| l.contains("\"build-finished\"") && serde_json::from_str::<Value>(l).is_ok()))
@@ -2038,6 +2040,12 @@ error: test failed, to rerun pass `--bin demo`"##;
         ] {
             assert!(!filter(cmd, raw).1, "expected pass for `{cmd}` on `{raw}`");
         }
+        // A hand-typed quiet text build prints nothing on success, as a killed JSON build does: not judged, never FAIL or PASS.
+        for cmd in ["cargo build -q", "cargo check --quiet"] {
+            let (out, failed) = filter(cmd, "\n");
+            assert!(!failed && out.contains("(status not judged)"), "{out}");
+        }
+        assert!(filter("cargo build -q", "error: could not compile `demo`").1);
         // A leading BOM is dropped before judging, also before a cargo JSON line.
         assert_eq!(filter("cargo build", "\u{feff}error: could not find Cargo.toml"), ("[agyfast-rs FAIL] cargo build\nerror: could not find Cargo.toml".into(), true));
         let json_first = CARGO_CHECK.split_once('\n').unwrap().1;
