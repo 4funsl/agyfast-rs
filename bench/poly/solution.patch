@@ -1,0 +1,303 @@
+diff --git a/Makefile b/Makefile
+index b6b21cd..1bb9d5c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,6 +1,6 @@
+ .PHONY: test test-api test-agent test-web
+ 
+-test: test-api test-agent
++test: test-api test-agent test-web
+ 
+ test-api:
+ 	python3 -m unittest discover -s api/tests -t .
+@@ -9,4 +9,4 @@ test-agent:
+ 	cd agent && test -z "$$(gofmt -l .)" && go vet ./... && go test ./...
+ 
+ test-web:
+-	cd web && node --test "tests/**/*.test.js"
++	cd web && node --test
+diff --git a/agent/status.go b/agent/status.go
+index cf3be62..c619f59 100644
+--- a/agent/status.go
++++ b/agent/status.go
+@@ -10,6 +10,7 @@ const (
+ 	Created Status = iota
+ 	InTransit
+ 	Delivered
++	Returned
+ 	Lost
+ )
+ 
+@@ -17,11 +18,12 @@ var statusNames = map[Status]string{
+ 	Created:   "created",
+ 	InTransit: "in_transit",
+ 	Delivered: "delivered",
++	Returned:  "returned",
+ 	Lost:      "lost",
+ }
+ 
+ // Lifecycle lists every status in reporting order.
+-var Lifecycle = []Status{Created, InTransit, Delivered, Lost}
++var Lifecycle = []Status{Created, InTransit, Delivered, Returned, Lost}
+ 
+ func (s Status) String() string {
+ 	if name, ok := statusNames[s]; ok {
+diff --git a/agent/summary.go b/agent/summary.go
+index 8703684..63a7da6 100644
+--- a/agent/summary.go
++++ b/agent/summary.go
+@@ -14,7 +14,11 @@ func Summarize(records []Record) string {
+ 		grams[record.Status] += record.Grams
+ 	}
+ 	var b strings.Builder
+-	for status, count := range counts {
++	for _, status := range Lifecycle {
++		count := counts[status]
++		if count == 0 {
++			continue
++		}
+ 		fmt.Fprintf(&b, "%s\t%d\t%d\n", status, count, grams[status])
+ 	}
+ 	return b.String()
+diff --git a/agent/summary_tests.go b/agent/summary_test.go
+similarity index 100%
+rename from agent/summary_tests.go
+rename to agent/summary_test.go
+diff --git a/api/models.py b/api/models.py
+index 678c576..b9c4c06 100644
+--- a/api/models.py
++++ b/api/models.py
+@@ -8,6 +8,7 @@ class Status(str, Enum):
+     CREATED = "created"
+     IN_TRANSIT = "in_transit"
+     DELIVERED = "delivered"
++    RETURNED = "returned"
+     LOST = "lost"
+ 
+ 
+@@ -19,3 +20,4 @@ class Parcel:
+     weight_kg: float
+     status: Status = Status.CREATED
+     delivered_at: Optional[str] = None
++    returned_at: Optional[str] = None
+diff --git a/api/rates.py b/api/rates.py
+index dcdd00b..3de3f74 100644
+--- a/api/rates.py
++++ b/api/rates.py
+@@ -49,7 +49,7 @@ def tier_price(weight_kg: float) -> int:
+     if weight_kg <= 0:
+         raise RateError(f"weight must be positive: {weight_kg}")
+     for limit, cents in TIERS:
+-        if weight_kg < limit:
++        if weight_kg <= limit:
+             return cents
+     limit, cents = TIERS[-1]
+     return cents + math.ceil(weight_kg - limit) * OVERSIZE_PER_KG
+diff --git a/api/serialize.py b/api/serialize.py
+index e2b6b28..067187c 100644
+--- a/api/serialize.py
++++ b/api/serialize.py
+@@ -14,6 +14,8 @@ def to_wire(parcel: Parcel) -> dict:
+     }
+     if parcel.delivered_at is not None:
+         wire["deliveredAt"] = parcel.delivered_at
++    if parcel.returned_at is not None:
++        wire["returnedAt"] = parcel.returned_at
+     return wire
+ 
+ 
+@@ -26,7 +28,10 @@ def from_wire(wire: dict) -> Parcel:
+     except ValueError:
+         raise ValueError(f"unknown status: {wire['status']}") from None
+     delivered_at = wire.get("deliveredAt")
+-    if (status is Status.DELIVERED) != (delivered_at is not None):
++    returned_at = wire.get("returnedAt")
++    if (status is Status.RETURNED) != (returned_at is not None):
++        raise ValueError("returnedAt must be set exactly when the status is returned")
++    if status is not Status.RETURNED and (status is Status.DELIVERED) != (delivered_at is not None):
+         raise ValueError("deliveredAt must be set exactly when the status is delivered")
+     return Parcel(
+         id=wire["id"],
+@@ -35,6 +40,7 @@ def from_wire(wire: dict) -> Parcel:
+         weight_kg=wire["weightGrams"] / 1000,
+         status=status,
+         delivered_at=delivered_at,
++        returned_at=returned_at,
+     )
+ 
+ 
+diff --git a/api/store.py b/api/store.py
+index 143cd27..1d12bfe 100644
+--- a/api/store.py
++++ b/api/store.py
+@@ -6,7 +6,7 @@ from typing import Optional
+ from .models import Parcel, Status
+ 
+ SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
+-COLUMNS = "id, carrier, zone, weight_grams, status, delivered_at"
++COLUMNS = "id, carrier, zone, weight_grams, status, delivered_at, returned_at"
+ 
+ 
+ class Store:
+@@ -17,10 +17,10 @@ class Store:
+ 
+     def save(self, parcel: Parcel) -> None:
+         self.db.execute(
+-            f"INSERT INTO parcels ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) "
++            f"INSERT INTO parcels ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?) "
+             "ON CONFLICT (id) DO UPDATE SET carrier = excluded.carrier, zone = excluded.zone, "
+             "weight_grams = excluded.weight_grams, status = excluded.status, "
+-            "delivered_at = excluded.delivered_at",
++            "delivered_at = excluded.delivered_at, returned_at = excluded.returned_at",
+             (
+                 parcel.id,
+                 parcel.carrier,
+@@ -28,6 +28,7 @@ class Store:
+                 round(parcel.weight_kg * 1000),
+                 parcel.status.value,
+                 parcel.delivered_at,
++                parcel.returned_at,
+             ),
+         )
+         self.db.commit()
+@@ -62,7 +63,7 @@ class Store:
+ 
+     @staticmethod
+     def _parcel(row) -> Parcel:
+-        parcel_id, carrier, zone, grams, status, delivered_at = row
++        parcel_id, carrier, zone, grams, status, delivered_at, returned_at = row
+         return Parcel(
+             id=parcel_id,
+             carrier=carrier,
+@@ -70,4 +71,5 @@ class Store:
+             weight_kg=grams / 1000,
+             status=Status(status),
+             delivered_at=delivered_at,
++            returned_at=returned_at,
+         )
+diff --git a/api/transitions.py b/api/transitions.py
+index 8737091..f9e8671 100644
+--- a/api/transitions.py
++++ b/api/transitions.py
+@@ -3,8 +3,9 @@ from .models import Parcel, Status
+ 
+ ALLOWED = {
+     Status.CREATED: {Status.IN_TRANSIT, Status.LOST},
+-    Status.IN_TRANSIT: {Status.DELIVERED, Status.LOST},
+-    Status.DELIVERED: set(),
++    Status.IN_TRANSIT: {Status.DELIVERED, Status.RETURNED, Status.LOST},
++    Status.DELIVERED: {Status.RETURNED},
++    Status.RETURNED: set(),
+     Status.LOST: set(),
+ }
+ 
+@@ -28,4 +29,6 @@ def advance(parcel: Parcel, new_status, at: str) -> Parcel:
+     parcel.status = new_status
+     if new_status is Status.DELIVERED:
+         parcel.delivered_at = at
++    if new_status is Status.RETURNED:
++        parcel.returned_at = at
+     return parcel
+diff --git a/db/schema.sql b/db/schema.sql
+index 4b83188..15161ae 100644
+--- a/db/schema.sql
++++ b/db/schema.sql
+@@ -36,9 +36,11 @@ CREATE TABLE parcels (
+     zone          TEXT NOT NULL REFERENCES zones (code),
+     weight_grams  INTEGER NOT NULL CHECK (weight_grams > 0),
+     status        TEXT NOT NULL DEFAULT 'created'
+-                  CHECK (status IN ('created', 'in_transit', 'delivered', 'lost')),
++                  CHECK (status IN ('created', 'in_transit', 'delivered', 'returned', 'lost')),
+     delivered_at  TEXT,
+-    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL))
++    returned_at   TEXT,
++    CHECK ((status = 'returned') = (returned_at IS NOT NULL)),
++    CHECK (status = 'returned' OR (status = 'delivered') = (delivered_at IS NOT NULL))
+ );
+ 
+ CREATE INDEX parcels_by_status ON parcels (status);
+@@ -49,7 +51,7 @@ CREATE TABLE parcel_events (
+     seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+     parcel_id  TEXT NOT NULL REFERENCES parcels (id),
+     status     TEXT NOT NULL
+-               CHECK (status IN ('created', 'in_transit', 'delivered', 'lost')),
++               CHECK (status IN ('created', 'in_transit', 'delivered', 'returned', 'lost')),
+     at         TEXT NOT NULL
+ );
+ 
+diff --git a/proto/parcel.proto b/proto/parcel.proto
+index 4d0f7d7..ea45224 100644
+--- a/proto/parcel.proto
++++ b/proto/parcel.proto
+@@ -14,6 +14,7 @@ enum ParcelStatus {
+   reserved "PARCEL_STATUS_HELD";
+   PARCEL_STATUS_DELIVERED = 4;
+   PARCEL_STATUS_LOST = 5;
++  PARCEL_STATUS_RETURNED = 6;
+ }
+ 
+ message Parcel {
+@@ -26,6 +27,8 @@ message Parcel {
+   reserved "eta";
+   // RFC 3339, UTC.
+   string delivered_at = 7;
++  // RFC 3339, UTC. Set exactly when the status is returned.
++  string returned_at = 8;
+ }
+ 
+ message ParcelEvent {
+diff --git a/web/src/format.js b/web/src/format.js
+index 6ac7123..7254042 100644
+--- a/web/src/format.js
++++ b/web/src/format.js
+@@ -4,8 +4,8 @@ const pad = (value) => String(value).padStart(2, "0");
+ export function formatDate(iso) {
+   const date = new Date(iso);
+   if (Number.isNaN(date.getTime())) throw new RangeError(`invalid timestamp: ${iso}`);
+-  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+-  return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())} UTC`;
++  const day = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
++  return `${day} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())} UTC`;
+ }
+ 
+ export function formatWeight(grams) {
+diff --git a/web/src/status.js b/web/src/status.js
+index 22cd04a..520265a 100644
+--- a/web/src/status.js
++++ b/web/src/status.js
+@@ -1,11 +1,12 @@
+ // Status presentation for the parcel table. Order: docs/CONTRACT.md, section "Statuses".
+ 
+-export const ORDER = ["created", "in_transit", "delivered", "lost"];
++export const ORDER = ["created", "in_transit", "delivered", "returned", "lost"];
+ 
+ export const STATUS_LABELS = {
+   created: "Label created",
+   in_transit: "In transit",
+   delivered: "Delivered",
++  returned: "Returned to sender",
+   lost: "Lost",
+ };
+ 
+@@ -13,6 +14,7 @@ export const BADGES = {
+   created: "badge-muted",
+   in_transit: "badge-info",
+   delivered: "badge-ok",
++  returned: "badge-warn",
+   lost: "badge-danger",
+ };
+ 
+diff --git a/web/src/table.js b/web/src/table.js
+index 649d2c8..c53627e 100644
+--- a/web/src/table.js
++++ b/web/src/table.js
+@@ -3,7 +3,8 @@ import { ORDER, badge, label } from "./status.js";
+ 
+ // One table row: [id, label, badge, when]. See docs/CONTRACT.md, section "Web table".
+ export function row(parcel) {
+-  const when = parcel.deliveredAt ? formatDate(parcel.deliveredAt) : "—";
++  const at = parcel.returnedAt || parcel.deliveredAt;
++  const when = at ? formatDate(at) : "—";
+   return [parcel.id, label(parcel.status), badge(parcel.status), when];
+ }
+ 

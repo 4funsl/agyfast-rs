@@ -1,0 +1,12 @@
+Parcels can now be returned to the sender. Implement the approved "Returns" section of docs/CONTRACT.md end to end: database schema, proto contract, API, depot agent and web table. Keep existing public names and the files the README calls generated.
+
+Also repair these incidents:
+
+• Quotes for a parcel that weighs exactly a tier limit are billed in the next tier.
+• The agent report lists statuses in a different order from run to run, and its summary regressions have never been executed.
+• The web table shows the wrong day and hour to customers outside UTC.
+• make test skips the web suite, and make test-web succeeds without running a single test.
+
+All supplied tests must keep passing unchanged in meaning. The acceptance command from the repository root is
+
+make test

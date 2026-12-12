@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
   throw "cargo not found. Install Rust from https://rustup.rs (it also needs the MSVC C++ build tools), then reopen the terminal."
 }
-Push-Location $PSScriptRoot
+Push-Location -LiteralPath $PSScriptRoot
 try {
   cargo build --release
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -17,4 +17,4 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
   }
 } finally { Pop-Location }
-Write-Host "Built: $(Join-Path $PSScriptRoot 'target\release\agyfast-rs.exe')"
+Write-Host "Built: agyfast-rs.exe in the release folder of cargo's target directory"

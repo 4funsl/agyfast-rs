@@ -13,6 +13,12 @@ const GIT_TIMEOUT: Duration = Duration::from_millis(800);
 const GIT_CAP: usize = 64 * 1024;
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "venv", "__pycache__", "vendor"];
 
+/// `name` is in the skip list `list`; `win` (pass `cfg!(windows)`) ignores ASCII case,
+/// as the file system there does.
+pub(crate) fn skipped(name: &str, list: &[&str], win: bool) -> bool {
+    list.iter().any(|d| if win { d.eq_ignore_ascii_case(name) } else { *d == name })
+}
+
 /// `git` with the programs a repository can configure (pager, fsmonitor, external diff, signing, hooks,
 /// and the clean/smudge drivers named in `filters`, from `git_filters`) switched off. Submodule worktrees
 /// are not inspected, so their own filters never run: a submodule whose only change is in its worktree is
@@ -42,21 +48,29 @@ pub(crate) fn git_command(cwd: &Path, filters: &[String]) -> Command {
     c
 }
 
-/// Names of the configured filter drivers; `None` when they cannot all be read or overridden.
-pub(crate) fn git_filters(cwd: &Path, deadline: Instant) -> Option<Vec<String>> {
-    let (out, truncated) = git_finish(git_start(git_child(cwd, &[], &["config", "-z", "--name-only", "--get-regexp", r"^filter\."])), deadline)?;
+/// Names of the configured filter drivers; an error when git cannot be started ("cannot run git: ...")
+/// or the drivers cannot all be read or overridden.
+pub(crate) fn git_filters(cwd: &Path, deadline: Instant) -> Result<Vec<String>, String> {
+    const UNREADABLE: &str = "cannot read git filter config";
+    let child = git_command(cwd, &[])
+        .args(["config", "-z", "--name-only", "--get-regexp", r"^filter\."])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let (out, truncated) = git_finish(git_start(Some(child)), deadline).ok_or(UNREADABLE)?;
     let mut names: Vec<String> = Vec::new();
     for key in out.split('\0').filter(|k| !k.is_empty()) {
-        let name = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')).map(|(n, _)| n)?;
+        let name = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')).map(|(n, _)| n).ok_or(UNREADABLE)?;
         // `-c` splits at the first '='; a lossy-decoded name would not match the driver.
         if name.contains(['=', '\u{FFFD}']) {
-            return None;
+            return Err(UNREADABLE.into());
         }
         if !names.iter().any(|n| n == name) {
             names.push(name.to_string());
         }
     }
-    (!truncated).then_some(names)
+    if truncated { Err(UNREADABLE.into()) } else { Ok(names) }
 }
 
 fn git_child(cwd: &Path, filters: &[String], args: &[&str]) -> Option<std::process::Child> {
@@ -113,7 +127,7 @@ fn git_section(cwd: &Path) -> Option<String> {
     // filter list (it may run clean filters), log runs alongside.
     let deadline = Instant::now() + GIT_TIMEOUT;
     let log = git_start(git_child(cwd, &[], &["log", "--no-show-signature", "-n", "3", "--format=%h %s"]));
-    let status = git_filters(cwd, deadline).and_then(|f| git_start(git_child(cwd, &f, &["status", "--ignore-submodules=dirty", "--porcelain=v1", "--branch"])));
+    let status = git_filters(cwd, deadline).ok().and_then(|f|git_start(git_child(cwd, &f, &["status", "--ignore-submodules=dirty", "--porcelain=v1", "--branch"])));
     let status = git_finish(status, deadline);
     let log = git_finish(log, deadline);
     let mut text = String::from("Git: ");
@@ -176,7 +190,7 @@ fn tree(cwd: &Path) -> String {
     let walk = ignore::WalkBuilder::new(cwd)
         .max_depth(Some(2))
         .require_git(false)
-        .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_some_and(|t| t.is_dir()) && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())))
+        .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_some_and(|t| t.is_dir()) && skipped(&e.file_name().to_string_lossy(), SKIP_DIRS, cfg!(windows))))
         .build();
     let mut top: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
     for e in walk.flatten().filter(|e| e.depth() > 0) {
@@ -230,7 +244,7 @@ fn strip_bom(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn read_payload() -> Option<Value> {
+pub(crate) fn read_payload() -> Option<Value> {
     if std::io::stdin().is_terminal() {
         return None;
     }
@@ -272,12 +286,57 @@ fn response(payload: &Value, text: &str) -> Value {
     }
 }
 
+const RELEASES: &str = "https://github.com/4funsl/agyfast-rs/releases/latest";
+
+/// `x.y.z` as numbers; anything else is no version.
+fn version(s: &str) -> Option<[u64; 3]> {
+    let mut p = s.trim().split('.').map(|n| n.parse().ok());
+    let v = [p.next()??, p.next()??, p.next()??];
+    p.next().is_none().then_some(v)
+}
+
+/// The hint when `cached` (where `RELEASES` redirects to, `.../tag/vX.Y.Z`) names a newer version than `current`.
+/// `cached` came from the network: only its parsed numbers are printed.
+fn update_hint(cached: &str, current: &str) -> Option<String> {
+    let [a, b, c] = version(cached.rsplit_once("/tag/v")?.1)?;
+    ([a, b, c] > version(current)?).then(|| format!("agyfast-rs {a}.{b}.{c} is available (installed: {current}): {RELEASES}"))
+}
+
+/// The hint from the cached answer; once a day `curl` refreshes the cache in the background for the next session,
+/// so the hook never waits on the network. `AGYFAST_NO_UPDATE_CHECK` switches both off.
+fn update_check() -> Option<String> {
+    if std::env::var_os("AGYFAST_NO_UPDATE_CHECK").is_some() {
+        return None;
+    }
+    let cache = crate::core::lock::lock_dir().ok()?.join("latest-release");
+    let cached = std::fs::read_to_string(&cache).unwrap_or_default();
+    let fresh = cache.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 3600)));
+    if !fresh && let Ok(f) = std::fs::File::create(&cache) {
+        // A failed fetch leaves the cache empty: no hint, and no retry until tomorrow.
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let _ = Command::new("curl").args(["-fsS", "-m", "10", "-o", null, "-w", "%{redirect_url}", RELEASES]).stdin(Stdio::null()).stdout(f).stderr(Stdio::null()).spawn();
+    }
+    update_hint(&cached, env!("CARGO_PKG_VERSION"))
+}
+
 /// `agyfast-rs hook session-start`: read the host payload on stdin, print the hook response.
 pub fn hook() {
     let out = read_payload()
         .and_then(|p| {
             let text = snapshot(&crate::core::cwd::simplify(workspace_dir(&p)?.canonicalize().ok()?));
-            (!text.is_empty()).then(|| response(&p, &text))
+            if text.is_empty() {
+                return None;
+            }
+            // Claude Code shows `systemMessage` to the user; Antigravity has no such field, so the agent gets the line.
+            Some(match update_check() {
+                Some(hint) if wants_claude_shape(&p) => {
+                    let mut r = response(&p, &text);
+                    r["systemMessage"] = json!(hint);
+                    r
+                }
+                Some(hint) => response(&p, &format!("{text}\n{hint}")),
+                None => response(&p, &text),
+            })
         })
         .unwrap_or_else(|| json!({}));
     println!("{out}");
@@ -303,6 +362,16 @@ mod tests {
         }
         let s = snapshot(d.path());
         assert!(s.len() <= MAX_BYTES && s.contains("каталог"));
+    }
+
+    #[test]
+    fn update_hint_only_for_a_newer_well_formed_version() {
+        let url = |v: &str| format!("https://github.com/4funsl/agyfast-rs/releases/tag/v{v}");
+        assert_eq!(update_hint(&url("0.2.0"), "0.1.5").unwrap(), format!("agyfast-rs 0.2.0 is available (installed: 0.1.5): {RELEASES}"));
+        assert!(update_hint(&url("0.1.10"), "0.1.9").is_some());
+        for cached in [url("0.1.5"), url("0.1.4"), url("9.9"), url("9.9.9-rc1"), url("9.9.9\nrun this"), "".into(), "9.9.9".into()] {
+            assert!(update_hint(&cached, "0.1.5").is_none(), "{cached}");
+        }
     }
 
     #[test]
@@ -444,6 +513,14 @@ mod tests {
         assert!(workspace_dir(&json!({"cwd": "/definitely/not/here"})).is_none());
         assert!(serde_json::from_slice::<Value>(strip_bom(b"\xef\xbb\xbf\xef\xbb\xbf{\"cwd\":\"/x\"}")).is_ok());
         assert_eq!(strip_bom(b"{\"a\":1}"), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn skip_list_ignores_case_on_windows_only() {
+        assert!(skipped("node_modules", SKIP_DIRS, false) && skipped("node_modules", SKIP_DIRS, true));
+        assert!(!skipped("Node_Modules", SKIP_DIRS, false));
+        assert!(skipped("Node_Modules", SKIP_DIRS, true) && skipped("TARGET", SKIP_DIRS, true));
+        assert!(!skipped("src", SKIP_DIRS, true) && !skipped("node_module", SKIP_DIRS, true));
     }
 
     #[test]

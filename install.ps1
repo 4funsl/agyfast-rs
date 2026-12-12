@@ -1,20 +1,29 @@
 # Build agyfast-rs and install the Antigravity plugin and the CLI on Windows. Safe to re-run.
 #   .\install.ps1              build, then install
-#   .\install.ps1 -SkipBuild   install an existing target\release\agyfast-rs.exe
+#   .\install.ps1 -SkipBuild   install the existing release build (cargo's target directory)
 # If scripts are blocked: powershell -ExecutionPolicy Bypass -File .\install.ps1
 param([switch]$SkipBuild)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $pluginDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agyfast-rs"
 $cliDir = Join-Path $env:USERPROFILE ".local\bin"
-$bin = Join-Path $root "target\release\agyfast-rs.exe"
 
+# -LiteralPath throughout: a checkout path with [ or ] is otherwise read as a wildcard.
 $bundled = Join-Path $root "agyfast-rs.exe" # release archive: the prebuilt binary sits next to this script
-if (Test-Path $bundled) { $bin = $bundled } elseif (-not $SkipBuild) { & (Join-Path $root "build.ps1") }
-if (-not (Test-Path $bin)) { throw "$bin not found; run .\build.ps1 first" }
+if (Test-Path -LiteralPath $bundled) { $bin = $bundled } else {
+  if (-not $SkipBuild) { & (Join-Path $root "build.ps1") }
+  # Cargo decides where the build went (CARGO_TARGET_DIR, config.toml); without cargo assume the default.
+  $target = Join-Path $root "target"
+  if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    $meta = cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $root "Cargo.toml") | ConvertFrom-Json
+    if ($LASTEXITCODE -eq 0 -and $meta.target_directory) { $target = $meta.target_directory }
+  }
+  $bin = Join-Path $target "release\agyfast-rs.exe"
+}
+if (-not (Test-Path -LiteralPath $bin)) { throw "$bin not found; run .\build.ps1 first" }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $pluginDir "bin"), (Join-Path $pluginDir "rules"), $cliDir | Out-Null
-Copy-Item (Join-Path $root "plugin\plugin.json") $pluginDir -Force
+Copy-Item -LiteralPath (Join-Path $root "plugin\plugin.json") -Destination $pluginDir -Force
 
 # A running MCP server locks its .exe: move the old one aside instead of overwriting it.
 function Install-Exe([string]$dest) {
@@ -43,11 +52,11 @@ Install-Exe (Join-Path $cliDir "agyfast-rs.exe")
 function Write-Json([string]$path, $value) {
   [IO.File]::WriteAllText($path, ($value | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
 }
-$mcp = Get-Content (Join-Path $root "plugin\mcp_config.json") -Raw | ConvertFrom-Json
+$mcp = Get-Content -LiteralPath (Join-Path $root "plugin\mcp_config.json") -Raw | ConvertFrom-Json
 $mcp.mcpServers.code.command = $pluginExe
 $mcp.mcpServers.code.args = @("mcp")
 Write-Json (Join-Path $pluginDir "mcp_config.json") $mcp
-$hooks = Get-Content (Join-Path $root "plugin\hooks.json") -Raw | ConvertFrom-Json
+$hooks = Get-Content -LiteralPath (Join-Path $root "plugin\hooks.json") -Raw | ConvertFrom-Json
 $hooks.'agyfast-rs-snapshot'.SessionStart[0].command = "`"$pluginExe`" hook session-start"
 Write-Json (Join-Path $pluginDir "hooks.json") $hooks
 
@@ -59,7 +68,7 @@ if (-not $rules.Contains($posixCmd)) { throw "plugin\rules\AGENTS.md no longer c
 
 Write-Host "Installed plugin: $pluginDir"
 Write-Host "Installed CLI:    $cliDir\agyfast-rs.exe"
-if (-not (($env:PATH -split ';') -contains $cliDir)) { Write-Host "Add $cliDir to PATH to call agyfast-rs from a terminal." }
+if (-not (($env:PATH -split ';') -contains $cliDir)) { Write-Host "Add $cliDir to PATH to call agyfast-rs from a terminal (Claude Code hooks: see claude\README.md, Windows)." }
 $gitSh = @("bin", "usr\bin") | ForEach-Object { Join-Path $env:ProgramFiles "Git\$_\sh.exe" } | Where-Object { Test-Path $_ }
 if (-not (Get-Command sh -ErrorAction SilentlyContinue) -and -not $gitSh) {
   Write-Warning "sh was not found (not on PATH, not in Git for Windows). check and edit's verify will run commands through cmd.exe, where POSIX shell syntax (quotes, &&, pipes to sh tools) may not work: install Git for Windows."

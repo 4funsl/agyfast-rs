@@ -49,12 +49,12 @@ curl -fsSL "https://github.com/4funsl/agyfast-rs/releases/download/$v/agyfast-rs
 $v = (irm https://api.github.com/repos/4funsl/agyfast-rs/releases/latest).tag_name
 $n = "agyfast-rs-$v-x86_64-pc-windows-msvc"
 iwr "https://github.com/4funsl/agyfast-rs/releases/download/$v/$n.zip" -OutFile "$n.zip"
-Expand-Archive "$n.zip" .; & ".\$n\install.ps1"
+Expand-Archive "$n.zip" .; powershell -NoProfile -ExecutionPolicy Bypass -File ".\$n\install.ps1"
 ```
 
 You can also download an archive by hand from
 [Releases](https://github.com/4funsl/agyfast-rs/releases), check it against `SHA256SUMS`, unpack it
-and run `./install.sh` (or `.\install.ps1`) inside. On macOS an archive downloaded with a browser
+and run `./install.sh` (or `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`) inside. On macOS an archive downloaded with a browser
 is quarantined: run `xattr -dr com.apple.quarantine .` in the unpacked folder first.
 
 **From source.** Requires a recent stable [Rust](https://rustup.rs) toolchain.
@@ -70,7 +70,7 @@ git clone https://github.com/4funsl/agyfast-rs && cd agyfast-rs
 
 ```powershell
 git clone https://github.com/4funsl/agyfast-rs; cd agyfast-rs
-.\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 Either way the installer puts the plugin in `~/.gemini/config/plugins/agyfast-rs`
@@ -100,16 +100,20 @@ spills to disk and no single result crowds out the rest.
 
 | Tool | One call does | Notable |
 | :--- | :--- | :--- |
-| **`search`** | 1–20 text, regex, glob, fuzzy-path or read-only `git` queries, concurrently | Source files before docs; `definition: true` returns each hit with its enclosing function or type |
-| **`outline`** | Symbols and line ranges for up to 40 files | Rust, TypeScript/JavaScript, Python, Go, JSON/TOML/YAML, Markdown; `file#Name` returns that definition's source |
+| **`search`** | 1–20 text, regex, symbol, glob, fuzzy-path or read-only `git` queries, concurrently | Source files before docs; a query with 3 or fewer hits returns each hit with its enclosing function or type (`definition: true` asks for it, `false` turns it off); `symbol` lists a name's definitions, imports, uses and tests; text and regex skip lockfiles, `*.min.*` and `*.map` unless the glob or a file path names them |
+| **`outline`** | Symbols and line ranges for up to 40 files; files of at most 60 lines come back whole | Rust, TypeScript/JavaScript, Python, Go, JSON/TOML/YAML, Markdown by grammar; SQL, proto, GraphQL, Terraform, Dockerfile, Makefile, CSS and shell by line scanner; `file#Name` returns that definition's source; an over-budget batch says how many files were cut |
 | **`edit`** | Exact-match edits or new files across up to 50 files, then an optional `verify` command | Atomic and file-locked; a target that matches more than once is rejected, never applied to every match |
-| **`check`** | 1–12 build, test or lint commands concurrently, with timeouts | Output compressed to errors and a summary; `&&` chains run in order |
+| **`check`** | 1–12 build, test or lint commands concurrently, at most 150 s per call | Output compressed to errors and a summary; long failures keep the lines around each error and up to three source snippets; a passing line is marked when 0 tests ran, tests were skipped or warnings were printed; a command that could not start is `NOT RUN`; `&&` chains run in order; `CI=1` is set when unset (`CI= cmd` clears it) |
 
 In Antigravity they appear as `mcp_agyfast-rs_code_search` and so on. Releases up to 0.1.3 published them as
 `batch_search`, `quick_outline`, `apply_edits` and `run_checks`; those names still work.
 
 A `SessionStart` hook also gives the agent a short snapshot of the workspace (git state, layout),
 so it does not spend its first turns on `ls` and `git status`.
+
+The same hook tells you when a newer release exists: once a day it asks GitHub in the background
+(`curl`, nothing but the request for the latest release page is sent) and the next session shows one
+line. It never downloads or installs anything. Set `AGYFAST_NO_UPDATE_CHECK=1` to switch it off.
 
 From a shell or a swarm worker the same tools are `agyfast-rs cli search | outline | slices | edit |
 check` — see `agyfast-rs cli --help`.
@@ -233,7 +237,8 @@ clones are not fetched from (git 2.44 or newer), and the options that would insp
 
 ### Which languages does it understand?
 Search, edits and checks are language-agnostic. Outlines and read-by-name use tree-sitter grammars
-for Rust, TypeScript/JavaScript, Python, Go, JSON, TOML, YAML and Markdown headings; cargo, common
+for Rust, TypeScript/JavaScript, Python, Go, JSON, TOML, YAML and Markdown headings, and line scanners for SQL, proto, GraphQL,
+Terraform/HCL, Dockerfiles, Makefiles, CSS/SCSS/Less and shell scripts; cargo, common
 test runners and linters have dedicated output compressors.
 
 ### How do I uninstall it?
