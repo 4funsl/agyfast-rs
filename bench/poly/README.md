@@ -30,14 +30,14 @@ python3 bench/stats.py run.jsonl
 
 | Check | What it proves |
 | :--- | :--- |
-| `api_tests`, `agent_tests`, `web_tests` | the candidate's own suites pass and still hold at least the shipped number of tests |
+| `api_tests`, `agent_tests`, `web_tests` | the candidate's own suites pass and still run the shipped tests (by count for Python and JavaScript, by name for Go) |
 | `api_returns`, `storage`, `rates` | hidden Python cases: transitions and wire rules, schema rules and `Store`, inclusive tier limits |
 | `agent_lint` | `gofmt -l` is empty and `go vet` passes |
 | `agent_summary_runs` | `TestSummaryOrder` and `TestSummarySkipsEmpty` really execute and pass |
 | `agent_hidden`, `web_hidden` | hidden Go and JavaScript cases for `returned`, report order and UTC dates |
 | `supplied_tests` | the tests the fixture shipped with, in their original wording, pass against the candidate |
 | `proto_contract` | new enum value is 6 and new field is 8; reserved numbers stay reserved |
-| `make_test` | `make test` passes and its output shows all three suites ran tests |
+| `make_test` | `make test` passes and its output shows all three suites ran tests; `make test-web` alone also runs tests |
 | `generated_untouched` | `web/dist` and `web/package-lock.json` are unchanged |
 
 The untouched fixture scores 3/14. `solution.patch` scores 14/14: `git apply <repo>/bench/poly/solution.patch` in a fresh fixture.

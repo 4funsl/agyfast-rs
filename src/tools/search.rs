@@ -522,16 +522,21 @@ impl Classifier {
             return (1, None);
         }
         if !syms.is_empty() {
-            return match syms.iter().rfind(|s| s.0 == n && is(&self.name, &s.2)) {
+            // The signature also holds parameter and return types: the name must be the declared one.
+            let declared = |sig: &str| is(&self.name, sig.split('(').next().unwrap_or(sig)) || self.declares(path, t);
+            return match syms.iter().rfind(|s| s.0 == n && declared(&s.2)) {
                 Some(s) => (0, Some((s.0, s.1))),
                 None => (2, None),
             };
         }
+        (if self.declares(path, t) { 0 } else { 2 }, None)
+    }
+
+    /// Whether the trimmed line `t` declares the name, by the per-language patterns.
+    fn declares(&self, path: &str, t: &str) -> bool {
+        let is = |m: &RegexMatcher, t: &str| m.is_match(t.as_bytes()).unwrap_or(false);
         let c_like = path.rsplit_once('.').is_some_and(|(_, e)| C_EXTS.contains(&e.to_ascii_lowercase().as_str()));
-        let def = is(&self.defs, t)
-            || self.bare.as_ref().is_some_and(|b| is(b, t))
-            || (c_like && !is(&self.stmt, t) && is(&self.c_method, t));
-        (if def { 0 } else { 2 }, None)
+        is(&self.defs, t) || self.bare.as_ref().is_some_and(|b| is(b, t)) || (c_like && !is(&self.stmt, t) && is(&self.c_method, t))
     }
 }
 
@@ -1713,6 +1718,15 @@ mod tests {
         assert!(call(dir.path(), json!([{"type": "symbol", "pattern": "CALC_SCORE", "caseSensitive": false}])).contains("[definitions]"));
         // A symbol query is not a plain content query: no tip.
         assert!(!run(json!({"cwd": dir.path(), "queries": [{"type": "symbol", "pattern": "calc_score"}]})).unwrap().contains("Tip:"));
+    }
+
+    #[test]
+    fn symbol_definitions_are_declarations_not_signatures_that_mention_the_name() {
+        let dir = tree(&[("a.rs", "pub struct Widget {\n    id: u32,\n}\n\npub fn consume(w: Widget) -> u32 {\n    w.id\n}\n\npub fn make() -> Widget {\n    Widget { id: 1 }\n}\n")]);
+        let out = call(dir.path(), json!([{"type": "symbol", "pattern": "Widget"}]));
+        let (defs, uses) = out.split_once("[usages]").unwrap();
+        assert!(defs.contains("pub struct Widget {") && !defs.contains("consume") && !defs.contains("make"), "{out}");
+        assert!(uses.contains(" 5: pub fn consume(w: Widget) -> u32 {") && uses.contains(" 9: pub fn make() -> Widget {"), "{out}");
     }
 
     #[test]

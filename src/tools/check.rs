@@ -1293,6 +1293,9 @@ fn failure_fold(mut lines: Vec<&str>, head: usize, tail: usize, max: usize) -> S
     if out.len() <= max {
         return out;
     }
+    if first >= n - 15 {
+        return budget::fold(&out, max); // the only errors are in the kept tail
+    }
     // Over its share: the first error cluster (28%) and the tail (72%), as upstream does.
     let end = (first..n - 15).find(|&i| !keep[i]).unwrap_or(n - 15);
     let lead = if first > 0 { format!("{}\n", marker(first)) } else { String::new() };
@@ -1533,7 +1536,7 @@ fn locations(out: &str) -> Vec<(String, usize)> {
 }
 
 /// `\n@ path:a-b` and the numbered lines around `line`, the named one marked `>`; only for a text
-/// file under 512 KiB inside `root` whose name is not a secret.
+/// regular file (a FIFO would block the read) under 512 KiB inside `root` whose name is not a secret.
 fn snippet(root: &Path, path: &str, line: usize) -> Option<String> {
     let secret = |name: &str| {
         let n = name.to_ascii_lowercase();
@@ -1543,7 +1546,7 @@ fn snippet(root: &Path, path: &str, line: usize) -> Option<String> {
     let named = Path::new(path);
     let file = root.join(named).canonicalize().ok()?;
     let names = [named.file_name(), file.file_name()];
-    if !file.starts_with(root) || names.iter().any(|n| n.and_then(|n| n.to_str()).is_none_or(secret)) || file.metadata().ok()?.len() >= 512 << 10 {
+    if !file.starts_with(root) || names.iter().any(|n| n.and_then(|n| n.to_str()).is_none_or(secret)) || !file.metadata().is_ok_and(|m| m.is_file() && m.len() < 512 << 10) {
         return None;
     }
     let bytes = std::fs::read(&file).ok()?;
@@ -2756,6 +2759,9 @@ error: test failed, to rerun pass `--bin demo`"##;
 
         let plain = numbered(300, &[]);
         assert_eq!(compress_failed(Kind::Generic, &plain, budget::CAP), generic(&plain));
+        // The only error is in the kept tail and the tail is over its share: folded, not a panic.
+        let late = compress_failed(Kind::Generic, &numbered(300, &[(295, &format!("error: {}", "x".repeat(900)))]), 400);
+        assert!(late.len() <= 400 && late.contains("error: xxx"), "{late}");
         let short = numbered(40, &[(20, "error: boom")]);
         assert_eq!(compress_failed(Kind::Generic, &short, budget::CAP), short);
 
@@ -2801,6 +2807,13 @@ error: test failed, to rerun pass `--bin demo`"##;
         let go = ctx("go vet ./...", "# x\nagent/summary.go:17:6: undefined: x", 1000).unwrap();
         assert!(go.starts_with("\nSource context:\n@ agent/summary.go:15-19\n  15 | code 15") && go.contains("\n> 17 | code 17\n"), "{go}");
         let tsc = ctx("npx tsc", "agent/summary.go(9,2): error TS1: x", 1000).unwrap();
+        #[cfg(unix)]
+        {
+            // A FIFO named by a diagnostic is never opened: reading it would block past the timeout.
+            let fifo = std::ffi::CString::new(p.join("pipe.go").to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(ctx("go vet ./...", "pipe.go:1:1: undefined: x", 1000).is_none());
+        }
         assert!(tsc.contains("@ agent/summary.go:7-11"), "{tsc}");
 
         let frames: String = ["a.py", "b.py", "c.py", "d.py"].iter().map(|f| format!("  File \"{}\", line 5, in f\n", p.join(f).display())).collect();

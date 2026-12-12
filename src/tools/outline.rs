@@ -137,7 +137,8 @@ fn small_or_outline(path: &Path, shown: &str) -> (String, Option<String>) {
             let n = src.lines().count() as i64;
             (slice_text(shown, &src, &[Ok((1, n))]), Some(outline_text(path, shown, &src)))
         }
-        _ => (outline_file(path, shown), None),
+        Ok(src) => (outline_text(path, shown, &src), None),
+        Err(_) => (outline_file(path, shown), None),
     }
 }
 
@@ -191,8 +192,8 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
         names
             .iter()
             .map(|name| {
-                let last = name.rsplit([':', '.']).next().unwrap_or(name);
-                let hit = |s: &&Sym| s.name == *name || s.name.rsplit('.').next() == Some(last) || s.name.split_whitespace().any(|w| w == name);
+                // A qualified request (`sales.orders`) must match in full; a bare one also matches the last part.
+                let hit = |s: &&Sym| s.name == *name || (!name.contains(['.', ':']) && s.name.rsplit('.').next() == Some(name.as_str())) || s.name.split_whitespace().any(|w| w == name);
                 let found: Vec<&Sym> = syms.iter().filter(hit).collect();
                 // `ALTER TABLE t` is returned only when no statement defines `t`.
                 let defined = found.iter().any(|s| !s.label.starts_with("alter "));
@@ -576,9 +577,11 @@ fn sql_syms(lines: &[&str]) -> Vec<Sym> {
             } else if !c.is_whitespace() {
                 start = start.or(Some(i));
                 last = i;
-                let tag = word(&line[line.char_indices().nth(k).map_or(line.len(), |p| p.0)..], is_ident);
-                if c == '$' && (k == 1 || !is_ident(cs[k - 2])) && !tag.starts_with(|c: char| c.is_ascii_digit()) && cs.get(k + tag.chars().count()) == Some(&'$') {
-                    let t: Vec<char> = cs[k - 1..=k + tag.chars().count()].to_vec();
+                let tag = (c == '$' && (k == 1 || !is_ident(cs[k - 2])))
+                    .then(|| cs[k..].iter().take_while(|c| is_ident(**c)).count())
+                    .filter(|&len| !cs.get(k).is_some_and(char::is_ascii_digit) && cs.get(k + len) == Some(&'$'));
+                if let Some(len) = tag {
+                    let t: Vec<char> = cs[k - 1..=k + len].to_vec();
                     k += t.len() - 1;
                     dollar = Some(t);
                 } else if matches!(c, '\'' | '"' | '`') {
@@ -1226,6 +1229,16 @@ mod tests {
         assert!(call(&files, &["Makefile#nope"], None).starts_with("No definition named `nope` in Makefile; outline follows:\n## Makefile (8 lines)\nL4-5 target test-web"));
         let syms = symbols_in(Path::new("db/schema.sql"), &schema);
         assert_eq!(syms[0], (4, 7, "table parcels".to_string()));
+        // A qualified name matches in full; a bare one matches every schema's table.
+        let two = [("q.sql", format!("CREATE TABLE sales.orders (id INT);\nCREATE TABLE audit.orders (id INT);\n{}", "-- filler\n".repeat(60)))];
+        let q = call(&two, &["q.sql#sales.orders"], None);
+        assert!(q.contains("1: CREATE TABLE sales.orders") && !q.contains("audit.orders"), "{q}");
+        assert!(call(&two, &["q.sql#missing.orders"], None).starts_with("No definition named `missing.orders`"));
+        let bare = call(&two, &["q.sql#orders"], None);
+        assert!(bare.contains("sales.orders") && bare.contains("audit.orders"), "{bare}");
+        // One very long statement line is scanned once, not once per character.
+        let wide = format!("INSERT INTO t VALUES {};\nCREATE TABLE after_wide (id INT);\n", "(1, 'x'),".repeat(40_000));
+        assert_eq!(symbols_in(Path::new("w.sql"), &wide), vec![(2, 2, "table after_wide".into())]);
         assert_eq!(symbols_in(Path::new("Makefile"), make), vec![(4, 5, "target test-web".into()), (7, 8, "target lint".into())]);
     }
 

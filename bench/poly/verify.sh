@@ -56,7 +56,12 @@ agent_lint() {
 }
 agent_tests() {
     cd "$(copy agent_tests)/agent"
-    go test -count=1 ./...
+    go test -count=1 -v ./... > out.txt 2>&1 || { cat out.txt; return 1; }
+    cat out.txt
+    # `go test` passes with no tests at all, so the shipped ones must be seen to run.
+    for name in TestStatusRoundTrip TestStatusUnknown TestParseLine TestScanSkipsCommentsAndReportsLines; do
+        ran "^--- PASS: $name " out.txt || return 1
+    done
 }
 agent_summary_runs() {
     cd "$(copy agent_summary)/agent"
@@ -121,7 +126,11 @@ make_test() {
     cd "$(copy make_test)"
     make test > out.txt 2>&1 || { cat out.txt; return 1; }
     cat out.txt
-    ran '^Ran [1-9][0-9]* tests' out.txt && ran '^ok[[:space:]]+parcelhub/agent' out.txt && ran ' tests [1-9][0-9]*$' out.txt
+    ran '^Ran [1-9][0-9]* tests' out.txt && ran '^ok[[:space:]]+parcelhub/agent' out.txt && ran ' tests [1-9][0-9]*$' out.txt || return 1
+    # The standalone target is an incident of its own: it must run tests, not only exit 0.
+    make test-web > web.txt 2>&1 || { cat web.txt; return 1; }
+    cat web.txt
+    ran ' tests [1-9][0-9]*$' web.txt
 }
 generated_untouched() {
     [[ -s web/dist/app.min.js && -s web/dist/app.min.js.map && -s web/package-lock.json ]] &&
