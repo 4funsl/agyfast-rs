@@ -208,27 +208,24 @@ fn stateful_chain_runs_in_one_shell_and_posix_without_sh_is_an_error() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("val=ok"), "the batch file's variable did not reach the next step:\n{text}");
 
-    // No sh anywhere: PATH is System32 only, and both Git install roots point at an empty directory.
-    let empty = tempfile::tempdir().unwrap();
+    // Without sh a multi-line command is an error, not a run of its first line. Windows resets `ProgramFiles`
+    // for every new process, so Git for Windows cannot be hidden: the case runs only on a machine without it
+    // (the decision itself is unit-tested as `shell_problem`).
     let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let marker = dir.path().join("ran.txt");
+    let git = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default().join("Git");
+    if git.join(r"bin\sh.exe").is_file() || git.join(r"usr\bin\sh.exe").is_file() {
+        return;
+    }
+    let empty = tempfile::tempdir().unwrap();
     let out = Command::new(BIN)
         .args(["cli", "check", "--cwd", cwd, "--full", "echo one > ran.txt\necho two"])
         .env("PATH", &sys)
-        .env("ProgramFiles", empty.path())
         .env("LOCALAPPDATA", empty.path())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let found = Command::new(BIN)
-        .args(["cli", "check", "--cwd", cwd, "--full", "which sh", "set"])
-        .env("PATH", &sys)
-        .env("ProgramFiles", empty.path())
-        .env("LOCALAPPDATA", empty.path())
-        .output()
-        .unwrap();
-    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}\nwhich sh and the environment:\n{}", String::from_utf8_lossy(&found.stdout));
-    assert!(!marker.exists(), "a multi-line command ran without sh:\n{text}");
+    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}");
+    assert!(!dir.path().join("ran.txt").exists(), "a multi-line command ran without sh:\n{text}");
 }
 
 #[test]
