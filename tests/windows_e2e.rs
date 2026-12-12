@@ -220,7 +220,8 @@ fn stateful_chain_runs_in_one_shell_and_posix_without_sh_is_an_error() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}");
+    let found = Command::new("cmd").args(["/D", "/C", "where sh"]).env("PATH", &sys).output().unwrap();
+    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}\nwhere sh: {}", String::from_utf8_lossy(&found.stdout));
     assert!(!marker.exists(), "a multi-line command ran without sh:\n{text}");
 }
 
@@ -251,6 +252,7 @@ fn bash_hook_chain_follows_filter_verdict() {
     let command = response["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap();
     // A FAIL verdict stops the chain, and so does a non-zero exit of the step whatever the filter printed.
     for (body, code, verdict) in [("printf '1 failed'; return 5", 1, "FAIL"), ("printf '3 passed'; return 0", 0, "PASS"), ("printf '3 passed'; return 5", 1, "PASS")] {
+        let _ = fs::remove_file(dir.path().join("continued")); // left by an earlier passing case
         let output = Command::new(&bash).args(["-c", &format!("pytest() {{ {body}; }}; {command}")]).current_dir(dir.path()).output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("[agyfast-rs {verdict}]")));
