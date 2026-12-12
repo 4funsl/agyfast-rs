@@ -220,8 +220,14 @@ fn stateful_chain_runs_in_one_shell_and_posix_without_sh_is_an_error() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let found = Command::new("cmd").args(["/D", "/C", "where sh"]).env("PATH", &sys).output().unwrap();
-    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}\nwhere sh: {}", String::from_utf8_lossy(&found.stdout));
+    let found = Command::new(BIN)
+        .args(["cli", "check", "--cwd", cwd, "--full", "which sh", "set"])
+        .env("PATH", &sys)
+        .env("ProgramFiles", empty.path())
+        .env("LOCALAPPDATA", empty.path())
+        .output()
+        .unwrap();
+    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}\nwhich sh and the environment:\n{}", String::from_utf8_lossy(&found.stdout));
     assert!(!marker.exists(), "a multi-line command ran without sh:\n{text}");
 }
 
