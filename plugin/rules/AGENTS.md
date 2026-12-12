@@ -9,7 +9,7 @@
 | >=3 small files (fixtures, configs, short sources; <=60 lines each) | one `outline` with every path (up to 40): files that small come back whole and numbered, not one `read_file` each |
 | One small file, known line ranges | built-in `read_file`, parallel, <=200 lines each |
 | >=2 searches or read-only `git` queries | one `search`, per-query `path`; type `symbol` finds where a name is defined and used |
-| >=2 edited blocks or files, or edit + check | `edit` (`bestEffort: true` for >=3 files) |
+| >=2 edited blocks or files, or edit + check | `edit` (`bestEffort: true` only for independent fixes, never for a signature plus its callers) |
 | Any build/test/lint command (cargo, pytest, go test, tsc, eslint), even one | `check`, not native `run_command` |
 
 ## Rules

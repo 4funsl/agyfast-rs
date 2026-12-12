@@ -2,6 +2,13 @@
 # Build agyfast-rs (or use the prebuilt binary of a release archive) and install the Antigravity plugin and the CLI. Safe to re-run.
 set -euo pipefail
 
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    echo "install.sh is for macOS and Linux. On Windows run: powershell -NoProfile -ExecutionPolicy Bypass -File .\\install.ps1" >&2
+    exit 1
+    ;;
+esac
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 plugin_dir="$HOME/.gemini/config/plugins/agyfast-rs"
 cli_dir="$HOME/.local/bin"

@@ -13,7 +13,8 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::fmt::Write;
 use std::fs;
 use std::io::Read;
@@ -68,6 +69,7 @@ pub fn run(args: Value) -> Result<String, String> {
     }
     let base = cwd::resolve(args.cwd.as_deref())?;
     let single = args.queries.len() == 1;
+    let git_filters = GitFilters::default();
     let parts: Vec<(String, Body, usize)> = args
         .queries
         .par_iter()
@@ -81,7 +83,7 @@ pub fn run(args: Value) -> Result<String, String> {
                 q.path.as_deref().map(|p| format!(" (in {p})")).unwrap_or_default()
             );
             let mut unreadable = 0;
-            let body = run_query(q, &base, &mut unreadable).unwrap_or_else(|e| Body::Text(format!("Error: {e}")));
+            let body = run_query(q, &base, &mut unreadable, &git_filters).unwrap_or_else(|e| Body::Text(format!("Error: {e}")));
             if unreadable > 0 {
                 header.push_str(&format!("\nIncomplete search: {unreadable} unreadable file(s)."));
             }
@@ -152,7 +154,7 @@ fn fit_list(items: &[String], total: usize, what: &str, room: usize) -> String {
     out.join("\n")
 }
 
-fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, String> {
+fn run_query(q: &Query, base: &Path, unreadable: &mut usize, git_filters: &GitFilters) -> Result<Body, String> {
     if q.kind == "symbol" && q.pattern.trim().is_empty() {
         return Err("a symbol pattern must be an identifier, e.g. `calc_score`".into());
     }
@@ -165,7 +167,7 @@ fn run_query(q: &Query, base: &Path, unreadable: &mut usize) -> Result<Body, Str
         return Err(format!("path does not exist: {}", root.display()));
     }
     match q.kind.as_str() {
-        "git" => run_git(&q.pattern, if root.is_file() { root.parent().unwrap_or(base) } else { &root }).map(Body::Text),
+        "git" => run_git(&q.pattern, if root.is_file() { root.parent().unwrap_or(base) } else { &root }, git_filters).map(Body::Text),
         "glob" => {
             let m = path_glob(&q.pattern)?;
             let files: Vec<_> = walk(&root, q, !dotty(&q.pattern), unreadable, None)?.into_iter().filter(|f| m(&root, f)).collect();
@@ -280,7 +282,7 @@ fn walk(root: &Path, q: &Query, hidden: bool, unreadable: &mut usize, noise: Opt
         .filter_entry(|e| {
             e.depth() == 0
                 || !(e.file_type().is_some_and(|t| t.is_dir())
-                    && e.file_name().to_str().is_some_and(|n| SKIP_DIRS.contains(&n)))
+                    && e.file_name().to_str().is_some_and(|n| snapshot::skipped(n, SKIP_DIRS, cfg!(windows))))
         })
         .build()
         .filter_map(|e| e.inspect_err(|_| *unreadable += 1).ok())
@@ -380,17 +382,23 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
     let max = q.max_results.unwrap_or(if mode == "content" { 200 } else { 40 }).clamp(1, 200);
     let def = q.definition == Some(true) && mode == "content";
     let ctx = if mode == "content" && !def { q.context_lines.unwrap_or(0).min(5) } else { 0 };
+    // A multi-line text query matches CRLF files too: each line break becomes `\r?\n`.
+    let crlf_text = q.multiline && q.kind == "text" && q.pattern.contains('\n');
+    let pattern = if crlf_text {
+        q.pattern.replace("\r\n", "\n").split('\n').map(regex_escape).collect::<Vec<_>>().join(r"\r?\n")
+    } else {
+        q.pattern.clone()
+    };
     let mut mb = RegexMatcherBuilder::new();
     mb.case_insensitive(q.case_sensitive == Some(false))
-        .fixed_strings(q.kind == "text")
+        .fixed_strings(q.kind == "text" && !crlf_text)
         .multi_line(true)
-        // CRLF mode bans `\n` in the pattern, which multi-line search needs.
-        .crlf(!q.multiline)
-        .dot_matches_new_line(q.multiline);
-    if !q.multiline {
-        mb.line_terminator(Some(b'\n'));
-    }
-    let matcher = mb.build(&q.pattern).map_err(|e| format!("invalid {} pattern: {e}", q.kind))?;
+        // `$` matches before `\r\n`; the CRLF line terminator this also sets is replaced next.
+        .crlf(true)
+        .dot_matches_new_line(q.multiline)
+        // A line terminator bans `\n` in the pattern, which multi-line search needs.
+        .line_terminator(if q.multiline { None } else { Some(b'\n') });
+    let matcher = mb.build(&pattern).map_err(|e| format!("invalid {} pattern: {e}", q.kind))?;
     // List modes print counts only, so they store no lines.
     let (hits, skipped) = grep(q, root, &matcher, if mode == "content" { max } else { 0 }, ctx, unreadable)?;
     if hits.is_empty() {
@@ -413,7 +421,9 @@ fn search(q: &Query, root: &Path, base: &Path, unreadable: &mut usize) -> Result
     // Source before documentation, so a capped result is not spent on Markdown; the sort is stable.
     files.sort_by_key(|f| is_doc(&f.path));
     let split = files.partition_point(|f| !is_doc(&f.path));
-    Ok(Body::Hits(Hits { files, split, ctx, cap: max, matcher: (def || narrow).then_some(matcher) }))
+    let n = files.len();
+    let (syms, widened) = ((0..n).map(|_| OnceCell::new()).collect(), (0..n).map(|_| OnceCell::new()).collect());
+    Ok(Body::Hits(Hits { files, split, ctx, cap: max, matcher: (def || narrow).then_some(matcher), syms, widened }))
 }
 
 fn no_matches(skipped: usize) -> Body {
@@ -675,6 +685,9 @@ struct Hits {
     cap: usize,
     /// `Some` for `definition: true` or a narrow query: widens visited files lazily.
     matcher: Option<RegexMatcher>,
+    /// Per file, filled on first render; shared by `full_len` and the final `fit`, so each file is parsed once.
+    syms: Vec<OnceCell<Vec<(usize, usize, String)>>>,
+    widened: Vec<OnceCell<Vec<Line>>>,
 }
 
 const MAX_SIG: usize = 80;
@@ -702,8 +715,7 @@ impl Hits {
     /// bytes are reached, then one notice.
     fn fit(&self, room: usize) -> String {
         let n = self.files.len();
-        let syms: Vec<OnceCell<Vec<(usize, usize, String)>>> = (0..n).map(|_| OnceCell::new()).collect();
-        let widened: Vec<OnceCell<Vec<Line>>> = (0..n).map(|_| OnceCell::new()).collect();
+        let (syms, widened) = (&self.syms, &self.widened);
         let stored: Vec<usize> = self.files.iter().map(|f| f.lines.iter().filter(|l| l.is_match).count()).collect();
         let (mut shown, mut blocks) = (vec![0; n], vec![String::new(); n]);
         let (mut used, mut total) = (0, 0); // `used`: block bytes, one newline each
@@ -915,17 +927,23 @@ fn fuzzy_score(pattern: &str, path: &str) -> Option<i64> {
     Some(total)
 }
 
-/// Shell-like split: whitespace separates, '…' and "…" group, `\` escapes
-/// (except inside single quotes).
+/// Shell-like split: whitespace separates, '…' and "…" group, `\` escapes a quote, a space
+/// or `\` (except inside single quotes); before any other character it is kept, so Windows
+/// paths like `src\lib.rs` reach git unchanged.
 fn split_args(s: &str) -> Result<Vec<String>, String> {
-    let (mut out, mut cur, mut quote, mut esc, mut started) = (Vec::new(), String::new(), None, false, false);
-    for ch in s.chars() {
-        if esc {
-            cur.push(ch);
-            esc = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            esc = true;
+    let (mut out, mut cur, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && quote != Some('\'') {
             started = true;
+            match chars.peek() {
+                Some(&c @ ('"' | '\'' | '\\' | ' ')) => {
+                    cur.push(c);
+                    chars.next();
+                }
+                Some(_) => cur.push('\\'),
+                None => return Err("dangling backslash at the end of the git query".into()),
+            }
         } else if let Some(q) = quote {
             if ch == q {
                 quote = None;
@@ -1147,9 +1165,19 @@ fn remote_name(name: &str) -> Result<(), String> {
 
 const GIT_OUT_CAP: u64 = 512 * 1024;
 
-fn run_git(pattern: &str, dir: &Path) -> Result<String, String> {
+/// Filter drivers per git working directory, read once per `search` call (never kept across
+/// calls, so a config change is seen next time); an error, such as a missing `git`, is kept too.
+type GitFilters = Mutex<HashMap<PathBuf, Result<Vec<String>, String>>>;
+
+fn run_git(pattern: &str, dir: &Path, filters: &GitFilters) -> Result<String, String> {
     let args = git_args(pattern)?;
-    let filters = snapshot::git_filters(dir, Instant::now() + Duration::from_secs(10)).ok_or("cannot read git filter config")?;
+    // The lock is held while reading, so queries for the same directory wait for the first one.
+    let filters = filters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| snapshot::git_filters(dir, Instant::now() + Duration::from_secs(10)))
+        .clone()?;
     let mut child = snapshot::git_command(dir, &filters)
         .args(&args)
         .stdout(Stdio::piped())
@@ -1193,6 +1221,39 @@ mod tests {
         assert_eq!(split_args(r#"log -n 5 --format="%h %s""#).unwrap(), ["log", "-n", "5", "--format=%h %s"]);
         assert_eq!(split_args(r#"grep 'a b' "" x\ y"#).unwrap(), ["grep", "a b", "", "x y"]);
         assert!(split_args(r#"log "unterminated"#).is_err());
+    }
+
+    #[test]
+    fn missing_git_is_reported_as_cannot_run_git() {
+        // PATH is process-wide and other tests spawn git: check in a child copy of this test binary.
+        if std::env::var_os("AGYFAST_NO_GIT_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let out = call(dir.path(), json!([{"type": "git", "pattern": "status"}, {"type": "git", "pattern": "log -1"}]));
+            for part in out.split("\n\n") {
+                assert!(part.lines().nth(1).is_some_and(|l| l.starts_with("Error: cannot run git")), "{out}");
+            }
+            return;
+        }
+        let empty = tempfile::tempdir().unwrap();
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tools::search::tests::missing_git_is_reported_as_cannot_run_git", "--exact", "--nocapture"])
+            .env("AGYFAST_NO_GIT_CHILD", "1")
+            .env("PATH", empty.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&st.stdout);
+        assert!(st.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&st.stderr));
+    }
+
+    #[test]
+    fn backslashes_escape_only_quotes_spaces_and_themselves() {
+        assert_eq!(split_args(r"diff -- src\lib.rs").unwrap(), ["diff", "--", r"src\lib.rs"]);
+        assert_eq!(split_args(r#"log --grep "say \"hi\"""#).unwrap(), ["log", "--grep", r#"say "hi""#]);
+        assert_eq!(split_args(r"log -- my\ dir/a.rs a\\b 'c\d'").unwrap(), ["log", "--", "my dir/a.rs", r"a\b", r"c\d"]);
+        assert_eq!(split_args(r#""C:\Users\x""#).unwrap(), [r"C:\Users\x"]);
+        let err = split_args(r"log -- src\").unwrap_err();
+        assert!(err.contains("dangling backslash"), "{err}");
+        assert!(git_args(r"log -- src\").is_err());
     }
 
     #[test]
@@ -1492,6 +1553,23 @@ mod tests {
     }
 
     #[test]
+    fn two_definition_queries_give_the_golden_text() {
+        if !cfg!(feature = "lang-rust") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn alpha() {\n    let x = 1;\n    hit(x);\n}\n\nfn beta() {\n    other();\n    hit(2);\n}\n").unwrap();
+        fs::write(dir.path().join("b.rs"), "struct S;\nimpl S {\n    fn gamma(&self) {\n        other();\n    }\n}\n").unwrap();
+        fs::write(dir.path().join("c.txt"), "x\nother\nhit here\n").unwrap();
+        let out = run(json!({"cwd": dir.path(), "queries": [
+            {"type": "text", "pattern": "hit", "definition": true},
+            {"type": "regex", "pattern": "other\\(\\)", "definition": true},
+        ]})).unwrap();
+        // Captured from 10cc951, before the caches moved into `Hits`.
+        assert_eq!(out, "## Query 1 [text] hit\na.rs\n L1-4 fn alpha()\n 1- fn alpha() {\n 2-     let x = 1;\n 3:     hit(x);\n 4- }\n L6-9 fn beta()\n 6- fn beta() {\n 7-     other();\n 8:     hit(2);\n 9- }\nc.txt\n 1- x\n 2- other\n 3: hit here\n\n## Query 2 [regex] other\\(\\)\na.rs\n L6-9 fn beta()\n 6- fn beta() {\n 7:     other();\n 8-     hit(2);\n 9- }\nb.rs\n L3-5 fn gamma(&self)\n 3-     fn gamma(&self) {\n 4:         other();\n 5-     }");
+    }
+
+    #[test]
     fn definition_clips_long_definitions_and_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let body: String = (2..=99).map(|i| format!("    line{i};\n")).collect();
@@ -1545,6 +1623,31 @@ mod tests {
         let out = call(dir.path(), json!([{"type": "regex", "pattern": "fo+", "multiline": true, "definition": false}, {"type": "regex", "pattern": "foo\\nbar", "multiline": true, "definition": false}]));
         let s: Vec<&str> = out.split("\n\n").collect();
         assert!(s[0].ends_with("a.txt\n 1: foo") && s[1].ends_with("a.txt\n 1: foo\n 2: bar"), "{out}");
+    }
+
+    #[test]
+    fn multiline_matches_crlf_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("crlf.txt"), "foo\r\nbar\r\n").unwrap();
+        fs::write(dir.path().join("lf.txt"), "foo\nbar\n").unwrap();
+        let both = "crlf.txt\n 1: foo\n 2: bar\nlf.txt\n 1: foo\n 2: bar";
+        for multiline in [false, true] {
+            let out = call(dir.path(), json!([
+                {"type": "regex", "pattern": "foo$", "multiline": multiline, "definition": false},
+                {"type": "text", "pattern": "foo\nbar", "multiline": multiline, "definition": false},
+                {"type": "text", "pattern": "o.b(", "multiline": multiline},
+            ]));
+            let s: Vec<&str> = out.split("\n\n").collect();
+            assert!(s[0].ends_with("crlf.txt\n 1: foo\nlf.txt\n 1: foo"), "multiline {multiline}: {out}");
+            if multiline {
+                assert!(s[1].ends_with(both), "{out}");
+            } else {
+                assert!(s[1].contains("Error: invalid text pattern"), "{out}");
+            }
+            assert!(s[2].ends_with("(no matches)"), "{out}");
+        }
+        let out = call(dir.path(), json!([{"type": "text", "pattern": "FOO\r\nb", "multiline": true, "caseSensitive": false, "definition": false}]));
+        assert!(out.ends_with(both), "{out}");
     }
 
     #[test]

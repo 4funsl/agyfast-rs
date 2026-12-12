@@ -88,11 +88,15 @@ fn is_plugin_root(dir: &Path) -> bool {
     is_plugin_root_with(dir, std::env::var_os("PLUGIN_ROOT"))
 }
 
-/// User home from `HOME`, then `USERPROFILE`; unset, empty and relative values are ignored.
-fn home_dir() -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(|p| p.is_absolute()).map(|p| {
-        p.canonicalize().map(simplify).unwrap_or(p)
-    })
+/// Every home from `HOME` and `USERPROFILE` (they can differ, e.g. under Git Bash); unset, empty and relative values are ignored.
+fn home_dirs() -> Vec<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.canonicalize().map(simplify).unwrap_or(p))
+        .collect()
 }
 
 /// Case-fold for comparison where the file system is case-insensitive by default (macOS, Windows).
@@ -101,16 +105,23 @@ fn fold(p: &Path) -> PathBuf {
 }
 
 /// What an implicit process directory is when it cannot be a workspace: the filesystem root, the home directory or a strict ancestor of it.
-fn non_workspace(dir: &Path, home: Option<&Path>) -> Option<&'static str> {
+fn non_workspace(dir: &Path, homes: &[PathBuf]) -> Option<&'static str> {
     if dir.parent().is_none() {
         return Some("the filesystem root");
     }
-    let (dir, home) = (fold(dir), fold(home?));
-    if dir == home {
+    let dir = fold(dir);
+    let homes: Vec<PathBuf> = homes.iter().map(|h| fold(h)).collect();
+    if homes.contains(&dir) {
         Some("the home directory")
     } else {
-        home.starts_with(&dir).then_some("an ancestor of the home directory")
+        homes.iter().any(|h| h.starts_with(&dir)).then_some("an ancestor of the home directory")
     }
+}
+
+/// `/c:/x` -> `c:/x` when `win`: a URI-style drive path some hosts send. Pure so every platform can test it.
+fn drive_uri(s: &str, win: bool) -> &str {
+    let b = s.as_bytes();
+    if win && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { &s[1..] } else { s }
 }
 
 /// Resolve the directory a tool call works in. An explicit `cwd` must be an
@@ -118,7 +129,7 @@ fn non_workspace(dir: &Path, home: Option<&Path>) -> Option<&'static str> {
 /// plugin's own install directory, the home directory, an ancestor of it or the root.
 pub fn resolve(cwd: Option<&str>) -> Result<PathBuf, String> {
     match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(given) => PathBuf::from(given)
+        Some(given) => PathBuf::from(drive_uri(given, cfg!(windows)))
             .canonicalize()
             .ok()
             .map(simplify)
@@ -135,7 +146,7 @@ pub fn resolve(cwd: Option<&str>) -> Result<PathBuf, String> {
                     dir.display()
                 ));
             }
-            if let Some(place) = non_workspace(&dir, home_dir().as_deref()) {
+            if let Some(place) = non_workspace(&dir, &home_dirs()) {
                 return Err(format!(
                     "Error: no cwd given and the process runs in {place} ({}), which is not a workspace. Pass an explicit absolute `cwd` (the workspace root).",
                     dir.display()
@@ -171,19 +182,20 @@ mod tests {
     #[test]
     fn implicit_home_ancestor_and_root_are_not_workspaces() {
         let home = Path::new(if cfg!(windows) { r"C:\Users\dev" } else { "/Users/dev" });
-        let at = |d: &str| non_workspace(Path::new(d), Some(home));
+        let homes = [home.to_path_buf()];
+        let at = |d: &str| non_workspace(Path::new(d), &homes);
         let (users, project, root) = if cfg!(windows) {
             (r"C:\Users", r"C:\Users\dev\project", r"C:\")
         } else {
             ("/Users", "/Users/dev/project", "/")
         };
-        assert_eq!(non_workspace(home, Some(home)), Some("the home directory"));
+        assert_eq!(non_workspace(home, &homes), Some("the home directory"));
         assert_eq!(at(users), Some("an ancestor of the home directory"));
         assert_eq!(at(root), Some("the filesystem root"));
         assert_eq!(at(project), None);
         assert_eq!(at(&format!("{}x", home.display())), None);
-        assert_eq!(non_workspace(Path::new(root), None), Some("the filesystem root"));
-        assert_eq!(non_workspace(home, None), None);
+        assert_eq!(non_workspace(Path::new(root), &[]), Some("the filesystem root"));
+        assert_eq!(non_workspace(home, &[]), None);
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -191,19 +203,46 @@ mod tests {
     fn home_comparison_ignores_case_here() {
         let home = Path::new(if cfg!(windows) { r"C:\Users\Dev" } else { "/Users/Dev" });
         let (same, up) = if cfg!(windows) { (r"c:\users\dev", r"c:\USERS") } else { ("/users/dev", "/USERS") };
-        assert_eq!(non_workspace(Path::new(same), Some(home)), Some("the home directory"));
-        assert_eq!(non_workspace(Path::new(up), Some(home)), Some("an ancestor of the home directory"));
+        let homes = [home.to_path_buf()];
+        assert_eq!(non_workspace(Path::new(same), &homes), Some("the home directory"));
+        assert_eq!(non_workspace(Path::new(up), &homes), Some("an ancestor of the home directory"));
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn home_comparison_is_exact_here() {
-        assert_eq!(non_workspace(Path::new("/users/dev"), Some(Path::new("/Users/Dev"))), None);
+        assert_eq!(non_workspace(Path::new("/users/dev"), &[PathBuf::from("/Users/Dev")]), None);
+    }
+
+    #[test]
+    fn every_home_is_checked() {
+        let (a, b, below, up) = if cfg!(windows) {
+            (r"D:\git-home", r"C:\Users\Lee", r"C:\Users\Lee\proj", r"C:\Users")
+        } else {
+            ("/srv/git-home", "/Users/lee", "/Users/lee/proj", "/Users")
+        };
+        let homes = [PathBuf::from(a), PathBuf::from(b)];
+        assert_eq!(non_workspace(Path::new(b), &homes), Some("the home directory"));
+        assert_eq!(non_workspace(Path::new(a), &homes), Some("the home directory"));
+        assert_eq!(non_workspace(Path::new(up), &homes), Some("an ancestor of the home directory"));
+        assert_eq!(non_workspace(Path::new(below), &homes), None);
+    }
+
+    #[test]
+    fn drive_uri_strips_slash_only_on_windows() {
+        assert_eq!(drive_uri("/c:/work/repo", true), "c:/work/repo");
+        assert_eq!(drive_uri("/c:/work/repo", false), "/c:/work/repo");
+        for s in ["/work/c:", "c:/work", "/1:/x", "/c", "/c:"] {
+            assert_eq!(drive_uri(s, false), s);
+        }
+        assert_eq!(drive_uri("/work/c:", true), "/work/c:");
+        assert_eq!(drive_uri("/1:/x", true), "/1:/x");
+        assert_eq!(drive_uri("/c:", true), "c:");
     }
 
     #[test]
     fn explicit_home_and_root_are_accepted() {
-        let home = home_dir().unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap());
+        let home = home_dirs().into_iter().next().unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap());
         assert_eq!(resolve(home.to_str()).unwrap(), simplify(home.canonicalize().unwrap()));
         let root = std::env::current_dir().unwrap().ancestors().last().unwrap().to_path_buf();
         assert_eq!(resolve(root.to_str()).unwrap(), simplify(root.canonicalize().unwrap()));

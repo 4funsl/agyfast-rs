@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -67,6 +68,7 @@ struct Run {
     kind: Kind,
     injected: bool,
     timeout: u64,
+    allowed: Duration, // the wait it was given: less than `timeout` when earlier commands used part of it
     steps: Vec<(String, Option<Run>)>, // chain steps; `None` = not run after a failure
     command: String, // empty for a chain: its steps carry their own
     dir: PathBuf,
@@ -257,7 +259,13 @@ fn body(r: &Run, full: bool, max: usize) -> String {
     match r.status {
         Status::Timeout => {
             let hint = if watch_mode(&r.command) { "\nHint: this looks like a watch or dev-server command; pass a run-once flag or another command." } else { "" };
-            format!("TIMED OUT after {}s, process {} killed\n{text}{hint}", r.timeout, if cfg!(windows) { "tree" } else { "group" })
+            // Slack for the moments between the call's start and this command's spawn.
+            let after = if r.allowed + Duration::from_millis(100) < Duration::from_secs(r.timeout) {
+                format!("{:.1}s (the rest of the {}s limit was used by earlier commands)", r.allowed.as_secs_f64(), r.timeout)
+            } else {
+                format!("{}s", r.timeout)
+            };
+            format!("TIMED OUT after {after}, process {} killed\n{text}{hint}", if cfg!(windows) { "tree" } else { "group" })
         }
         _ => text,
     }
@@ -271,7 +279,7 @@ fn execute(command: &str, dir: &Path, timeout: u64) -> Run {
 fn execute_within(command: &str, dir: &Path, timeout: u64, wait: Duration) -> Run {
     if wait.is_zero() {
         let (command, dir) = (command.to_string(), dir.to_path_buf());
-        return Run { status: Status::NotRun, ms: 0, out: String::new(), kind: kind(&command), injected: false, timeout, steps: Vec::new(), command, dir };
+        return Run { status: Status::NotRun, ms: 0, out: String::new(), kind: kind(&command), injected: false, timeout, allowed: wait, steps: Vec::new(), command, dir };
     }
     match split_chain(command) {
         Some(steps) => execute_chain(&steps, dir, timeout, wait),
@@ -284,7 +292,7 @@ fn execute_within(command: &str, dir: &Path, timeout: u64, wait: Duration) -> Ru
 fn execute_one(command: &str, dir: &Path, timeout: u64, wait: Duration) -> Run {
     let (cmd, path) = (command.to_string(), dir.to_path_buf());
     if wait.is_zero() {
-        return Run { status: Status::Timeout, ms: 0, out: String::new(), kind: kind(command), injected: false, timeout, steps: Vec::new(), command: cmd, dir: path };
+        return Run { status: Status::Timeout, ms: 0, out: String::new(), kind: kind(command), injected: false, timeout, allowed: wait, steps: Vec::new(), command: cmd, dir: path };
     }
     let json = inject_json(command);
     let start = Instant::now();
@@ -293,7 +301,7 @@ fn execute_one(command: &str, dir: &Path, timeout: u64, wait: Duration) -> Run {
         Err(e) => (Status::Error(e.to_string()), String::new()),
     };
     let (ms, out, kind) = (start.elapsed().as_millis(), clean(&out), kind(command));
-    Run { status, ms, out, kind, injected: json.is_some(), timeout, steps: Vec::new(), command: cmd, dir: path }
+    Run { status, ms, out, kind, injected: json.is_some(), timeout, allowed: wait, steps: Vec::new(), command: cmd, dir: path }
 }
 
 #[derive(Debug, PartialEq)]
@@ -318,7 +326,10 @@ fn chain_steps(parts: Vec<&str>, win: bool) -> Option<Vec<Step<'_>>> {
         "export", "source", ".", "set", "unset", "alias", "unalias", "shopt", "umask", "pushd", "popd", "eval", "exec",
         "trap", "ulimit", "readonly", "declare", "typeset", "local", "hash", "shift", "exit", "return", "builtin", "command",
     ];
+    // cmd.exe state: batch files and `call` can set variables, `activate` changes PATH, `X:` the drive.
+    const WIN_STATEFUL: &[&str] = &["call", "chdir", "activate", "conda", "path", "setlocal"];
     let eq = |a: &str, b: &str| if win { a.eq_ignore_ascii_case(b) } else { a == b };
+    let drive = |s: &str| s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
     parts
         .into_iter()
         .map(|p| {
@@ -328,9 +339,16 @@ fn chain_steps(parts: Vec<&str>, win: bool) -> Option<Vec<Step<'_>>> {
             if eq(prog, "cd") {
                 let dir = w.get(1).filter(|_| i == 0 && w.len() == 2)?.1;
                 let bare = dir.trim_matches(['\'', '"']); // quotes left inside (`"my dir"/sub`): let the shell parse it
-                (!(dir.starts_with(['-', '~']) || dir.contains(['$', '*', '?']) || (win && dir.contains('%')) || bare.contains(['\'', '"'])))
+                // shortcut: any `cd X:...` runs as one shell, as the current drive is not known here; pass the cwd in if same-drive chains need splitting.
+                (!(dir.starts_with(['-', '~']) || dir.contains(['$', '*', '?']) || (win && (dir.contains('%') || drive(bare))) || bare.contains(['\'', '"'])))
                     .then_some(Step::Cd(bare))
-            } else if prog.contains(['\'', '"', '$', '%']) || STATEFUL.iter().any(|&s| eq(prog, s)) {
+            } else if prog.contains(['\'', '"', '$', '%'])
+                || STATEFUL.iter().any(|&s| eq(prog, s))
+                || (win
+                    && (WIN_STATEFUL.iter().any(|&s| eq(basename(prog), s))
+                        || (drive(prog) && prog.len() == 2 && w.len() == 1)
+                        || [".bat", ".cmd"].iter().any(|e| prog.to_ascii_lowercase().ends_with(e))))
+            {
                 None
             } else {
                 Some(Step::Run(p))
@@ -414,9 +432,14 @@ fn filterable(step: &str) -> bool {
         && !words(step).iter().any(|(_, w)| RAW.iter().any(|f| w == f || w.strip_prefix(f).is_some_and(|r| r.starts_with('='))))
 }
 
+/// After a filtered step: fails when the step itself exited non-zero. bash sets `PIPESTATUS`, zsh `pipestatus`;
+/// a shell with neither gets `[ "" = 0 ]`, which stops the chain.
+const STATUS_GUARD: &str = r#" && [ "${PIPESTATUS[0]:-${pipestatus[1]}}" = 0 ]"#;
+
 /// `command` with each filterable step of a plain command or `&&` chain turned
-/// into `STEP 2>&1 | EXE cli filter 'STEP'` (cargo builds get JSON diagnostics): pass or fail
-/// comes from the output text, and the step's own exit code is lost; other steps stay as written. A trailing `2>&1` on a step is dropped (the
+/// into `STEP 2>&1 | EXE cli filter 'STEP' && [ "${PIPESTATUS[0]:-${pipestatus[1]}}" = 0 ]`
+/// (cargo builds get JSON diagnostics): the filter judges the output text, and the guard keeps the
+/// step's own non-zero exit in bash and zsh; other steps stay as written. A trailing `2>&1` on a step is dropped (the
 /// rewrite adds its own); any other redirection or pipe leaves the command alone.
 /// `None` when nothing would change.
 fn rewrite(command: &str, exe: &str) -> Option<String> {
@@ -433,7 +456,7 @@ fn rewrite(command: &str, exe: &str) -> Option<String> {
             true => {
                 let p = p.strip_suffix("2>&1").map_or(p, str::trim_end);
                 // The original command leads the pipeline, so the host's permission rules for it still match.
-                format!("{} 2>&1 | {exe} cli filter {}", inject_json(p).as_deref().unwrap_or(p), sh_quote(p))
+                format!("{} 2>&1 | {exe} cli filter {}{STATUS_GUARD}", inject_json(p).as_deref().unwrap_or(p), sh_quote(p))
             }
             false => p.to_string(),
         })
@@ -459,9 +482,9 @@ fn pre_bash(payload: &str, exe: &str) -> Option<Value> {
 
 /// `agyfast-rs hook pre-bash`: read the hook payload on stdin, print the rewrite or nothing.
 pub fn pre_bash_hook() {
-    let mut payload = String::new();
     let exe = std::env::current_exe().ok();
-    if std::io::stdin().read_to_string(&mut payload).is_ok()
+    // The bounded reader answers once a complete object arrived, even if the host keeps stdin open.
+    if let Some(payload) = crate::tools::snapshot::read_payload().map(|v| v.to_string())
         && let Some(out) = exe.as_deref().and_then(Path::to_str).and_then(|exe| pre_bash(&payload, exe))
     {
         println!("{out}");
@@ -474,8 +497,10 @@ pub fn filter(command: &str, raw: &str) -> (String, bool) {
     let (k, out) = (kind(command), clean(raw));
     // A JSON build with no result line was killed or cut; `-q $X` builds without JSON print nothing on success.
     // Empty output of a quiet build is a text-mode success or a JSON build killed before its first record: no verdict.
-    let quiet_empty = k == Kind::Cargo && out.trim().is_empty() && words(command).iter().any(|(_, w)| matches!(*w, "-q" | "--quiet"));
-    let failed = failed(k, &out).filter(|_| !quiet_empty).map(|f| {
+    // A test run that printed nothing (a crash, or killed) is no pass either; silent linters keep their PASS.
+    let unjudged = out.trim().is_empty()
+        && (k == Kind::Tests || k == Kind::Cargo && words(command).iter().any(|(_, w)| matches!(*w, "-q" | "--quiet")));
+    let failed = failed(k, &out).filter(|_| !unjudged).map(|f| {
         f || (k == Kind::Cargo && inject_json(command).is_some() && !out.contains("Finished ")
             // a parsed record, not the text: a stream cut inside its last line has no result
             && !out.lines().any(|l| l.contains("\"build-finished\"") && serde_json::from_str::<Value>(l).is_ok()))
@@ -567,10 +592,14 @@ fn execute_chain(steps: &[Step], dir: &Path, timeout: u64, wait: Duration) -> Ru
         }
     }
     let ms = start.elapsed().as_millis();
-    Run { status, ms, out: String::new(), kind: Kind::Generic, injected: false, timeout, steps: done, command: String::new(), dir: base }
+    Run { status, ms, out: String::new(), kind: Kind::Generic, injected: false, timeout, allowed: wait, steps: done, command: String::new(), dir: base }
 }
 
 fn spawn_and_wait(command: &str, dir: &Path, timeout: Duration) -> std::io::Result<(Status, String)> {
+    #[cfg(windows)]
+    if let Some(e) = shell_problem(command, dir, find_sh().is_some()) {
+        return Err(std::io::Error::other(e));
+    }
     // One temp file for stdout and stderr: interleaved, and no pipe can fill up and deadlock.
     let mut file = tempfile::tempfile()?;
     let mut cmd = shell(command);
@@ -665,7 +694,7 @@ fn needs_sh(command: &str) -> bool {
     const POSIX_CMD: &[&str] = &[
         "true", "false", "sleep", "test", "[", "seq", "export", "source", ".", "unset", "if", "for", "while",
         "until", "case", "sh", "bash", "env", "printf", "touch", "rm", "cp", "mv", "ls", "cat", "head", "tail",
-        "grep", "sed", "awk", "wc", "which", "pwd",
+        "grep", "sed", "awk", "wc", "which", "pwd", "xargs", "tee", "diff", "chmod",
     ];
     let b = command.as_bytes();
     let (mut segs, mut start, mut in_dq, mut i) = (Vec::new(), 0, false, 0);
@@ -699,18 +728,42 @@ fn needs_sh(command: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn find_sh() -> Option<&'static std::path::PathBuf> {
-    use std::path::PathBuf;
+fn find_sh() -> Option<&'static PathBuf> {
     static SH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     SH.get_or_init(|| {
-        let on_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("sh.exe")).collect::<Vec<_>>());
-        let git = std::env::var_os("ProgramFiles").map(|p| {
-            let git = PathBuf::from(p).join("Git");
-            vec![git.join(r"bin\sh.exe"), git.join(r"usr\bin\sh.exe")]
-        });
-        on_path.into_iter().chain(git).flatten().find(|p| p.is_file())
+        let var = std::env::var_os;
+        let git_exe = |d: &Path| d.join("git.exe").is_file();
+        sh_candidates(var("PATH").as_deref(), var("ProgramFiles").as_deref(), var("LOCALAPPDATA").as_deref(), git_exe)
+            .into_iter()
+            .find(|p| p.is_file())
     })
     .as_ref()
+}
+
+/// Where `sh.exe` may be, in search order: each `PATH` dir; `bin` and `usr\bin` beside each `PATH` dir
+/// holding `git.exe` (Git's `cmd` dir); `%ProgramFiles%\Git`; `%LOCALAPPDATA%\Programs\Git`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sh_candidates(path: Option<&OsStr>, program_files: Option<&OsStr>, local_app_data: Option<&OsStr>, has_git: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let git_root = |root: &Path| [root.join("bin").join("sh.exe"), root.join("usr").join("bin").join("sh.exe")];
+    let mut out: Vec<PathBuf> = dirs.iter().map(|d| d.join("sh.exe")).collect();
+    out.extend(dirs.iter().filter(|d| has_git(d)).filter_map(|d| d.parent()).flat_map(git_root));
+    out.extend(program_files.map(|p| Path::new(p).join("Git")).iter().flat_map(|r| git_root(r)));
+    out.extend(local_app_data.map(|p| Path::new(p).join("Programs").join("Git")).iter().flat_map(|r| git_root(r)));
+    out
+}
+
+/// Why `command` must not run on Windows, or `None`: it needs a POSIX shell and none was found, or
+/// it would run under `cmd.exe` in a UNC directory (cmd.exe then falls back to the Windows directory).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shell_problem(command: &str, dir: &Path, has_sh: bool) -> Option<String> {
+    let sh = needs_sh(command);
+    if sh && !has_sh {
+        return Some("no sh.exe found, and this command needs a POSIX shell (several lines, POSIX syntax or a POSIX tool); install Git for Windows (https://git-scm.com) or put its sh.exe on PATH, or rewrite it for cmd.exe".into());
+    }
+    let d = dir.to_string_lossy().replace('/', "\\");
+    let unc = d.starts_with(r"\\?\UNC\") || (d.starts_with(r"\\") && !d.starts_with(r"\\?\") && !d.starts_with(r"\\.\"));
+    (!sh && unc).then(|| format!("cmd.exe cannot run in the UNC directory {}; map a drive letter to it or install Git for Windows so sh.exe is used", dir.display()))
 }
 
 /// Windows runs plain commands directly via `cmd.exe` so `\` paths and NTSTATUS exit
@@ -1493,8 +1546,9 @@ fn source_context(r: &Run, body: &str, room: usize) -> Option<String> {
     let root = r.dir.canonicalize().ok()?;
     let mut out = String::from("\nSource context:");
     let mut shown = 0;
-    for (path, line) in locations(&r.out) {
-        if let Some(s) = snippet(&root, &path, line).filter(|s| out.len() + s.len() <= room) {
+    for (paths, line) in locations(&r.out) {
+        // The longest candidate that is a file wins: `my proj/a.py`, not a decoy `proj/a.py`.
+        if let Some(s) = paths.iter().find_map(|p| snippet(&root, p, line)).filter(|s| out.len() + s.len() <= room) {
             out += &s;
             shown += 1;
             if shown == 3 {
@@ -1505,30 +1559,51 @@ fn source_context(r: &Run, body: &str, room: usize) -> Option<String> {
     (shown > 0).then_some(out)
 }
 
-/// `(path, line)` named by `File "p", line N` (innermost first), `p:N[:C]: msg` and `p(N,C): msg`.
-fn locations(out: &str) -> Vec<(String, usize)> {
+/// Locations named by `File "p", line N` (innermost first), `p:N[:C]: msg` and `p(N[,C]): msg`: candidate
+/// paths longest first (a path may hold spaces, so each tail after a space is a shorter guess) and the line.
+fn locations(out: &str) -> Vec<(Vec<String>, usize)> {
     let (mut py, mut other) = (Vec::new(), Vec::new());
     for l in out.lines() {
         let t = l.trim_start();
         if let Some((p, rest)) = t.strip_prefix("File \"").and_then(|r| r.split_once("\", line ")) {
             let n = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-            py.extend(n.parse().ok().map(|n| (p.to_string(), n)));
+            py.extend(n.parse().ok().map(|n| (vec![p.to_string()], n)));
             continue;
         }
-        let at = t.split_whitespace().find_map(|w| {
-            if let Some((p, lc)) = w.strip_suffix("):").and_then(|w| w.rsplit_once('(')) {
-                return Some((p, lc.split(',').next()?.parse().ok()?));
-            }
-            let w = w.strip_suffix(':')?;
-            let mut it = w.rsplitn(3, ':');
-            let (a, b) = (it.next()?, it.next()?);
-            match (it.next(), b.parse::<usize>(), a.parse::<usize>()) {
-                (Some(p), Ok(n), Ok(_)) => Some((p, n)),
-                (_, _, Ok(n)) => Some((w.rsplit_once(':')?.0, n)),
+        let b = t.as_bytes();
+        let digits = |from: usize| from + b[from.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let (mut i, mut from) = (0, 0);
+        while i < b.len() {
+            // The location suffix at `i`: `:N:`, `:N:C:` or `(N):` / `(N,C):` ending a word, and the byte after it.
+            let end = digits(i + 1);
+            let word_end = |at: usize| b.get(at).is_none_or(|c| c.is_ascii_whitespace());
+            let found = match b[i] {
+                b':' if end > i + 1 && b.get(end) == Some(&b':') => {
+                    let col = digits(end + 1);
+                    if word_end(end + 1) { Some(end + 1) } else { (col > end + 1 && b.get(col) == Some(&b':') && word_end(col + 1)).then_some(col + 1) }
+                }
+                b'(' if end > i + 1 => {
+                    let close = if b.get(end) == Some(&b',') && digits(end + 1) > end + 1 { digits(end + 1) } else { end };
+                    (t[close..].starts_with("):") && word_end(close + 2)).then_some(close + 2)
+                }
                 _ => None,
+            };
+            let Some(next) = found else {
+                i += 1;
+                continue;
+            };
+            let n = t[i + 1..end].parse().ok();
+            // The path starts after the last opening quote or `: ` before it, else at the line start.
+            let seg = &t[from..i];
+            let start = [seg.rfind(['"', '\'', '`']).map(|q| q + 1), seg.rfind(": ").map(|c| c + 2)].into_iter().flatten().max().unwrap_or(0);
+            let seg = seg[start..].trim();
+            let tails = std::iter::once(seg).chain(seg.match_indices(' ').map(|(s, _)| seg[s + 1..].trim_start()));
+            let paths: Vec<String> = tails.filter(|p| !p.is_empty()).map(String::from).collect();
+            if let (Some(n), false) = (n, paths.is_empty()) {
+                other.push((paths, n));
             }
-        });
-        other.extend(at.filter(|(p, _)| !p.is_empty()).map(|(p, n)| (p.to_string(), n)));
+            (i, from) = (next, next);
+        }
     }
     py.reverse();
     let mut seen = HashSet::new();
@@ -2031,7 +2106,8 @@ error: test failed, to rerun pass `--bin demo`"##;
         let r = execute("sleep 0.7 && sleep 0.7 && sleep 0.7", dir.path(), 1);
         assert_eq!(r.status, Status::Timeout);
         assert!(r.ms < 1800, "took {}ms", r.ms);
-        assert!(body(&r, false, budget::CAP).contains("TIMED OUT after 1s") && body(&r, false, budget::CAP).ends_with("Not run: `sleep 0.7`"));
+        let b = body(&r, false, budget::CAP);
+        assert!(b.contains("TIMED OUT after 0.") && b.contains("(the rest of the 1s limit was used by earlier commands)") && b.ends_with("Not run: `sleep 0.7`"), "{b}");
     }
 
     #[test]
@@ -2093,7 +2169,7 @@ error: test failed, to rerun pass `--bin demo`"##;
         assert_eq!(
             out,
             json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": {
-                "command": "cargo check --message-format=json --all-targets 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check --all-targets'",
+                "command": "cargo check --message-format=json --all-targets 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check --all-targets'@G".replace("@G", STATUS_GUARD),
                 "description": "check", "timeout": 120000, "run_in_background": false, "future_field": {"x": [1]}}}})
         );
         assert!(out["hookSpecificOutput"].get("permissionDecision").is_none());
@@ -2102,24 +2178,37 @@ error: test failed, to rerun pass `--bin demo`"##;
         assert!(odd.to_string().contains("| '/My Tools/agyfast-rs' cli filter"), "{odd}");
     }
 
+    /// `s` with each `@G` replaced by the status guard.
+    fn g(s: &str) -> String {
+        s.replace("@G", STATUS_GUARD)
+    }
+
+    #[test]
+    fn rewritten_steps_end_with_the_status_guard() {
+        assert_eq!(
+            rewritten("pytest && git commit -m x").as_deref(),
+            Some(r#"pytest 2>&1 | /opt/agy/agyfast-rs cli filter 'pytest' && [ "${PIPESTATUS[0]:-${pipestatus[1]}}" = 0 ] && git commit -m x"#)
+        );
+    }
+
     #[test]
     fn hook_rewrites_each_check_step_of_a_chain() {
         assert_eq!(
             rewritten("cd crates/x && cargo check && cargo test foo").as_deref(),
-            Some("cd crates/x && cargo check --message-format=json 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check' && cargo test foo 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test foo'")
+            Some(g("cd crates/x && cargo check --message-format=json 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check'@G && cargo test foo 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test foo'@G").as_str())
         );
         // A trailing 2>&1 is the model's habit, not a wish for raw output; other steps stay as written.
         assert_eq!(
             rewritten("cargo test 2>&1").as_deref(),
-            Some("cargo test 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test'")
+            Some(g("cargo test 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test'@G").as_str())
         );
         assert_eq!(
             rewritten("cargo check --all-targets 2>&1 && echo done 2>&1").as_deref(),
-            Some("cargo check --message-format=json --all-targets 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check --all-targets' && echo done 2>&1")
+            Some(g("cargo check --message-format=json --all-targets 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo check --all-targets'@G && echo done 2>&1").as_str())
         );
         assert_eq!(
             rewritten("cargo run && cargo clippy").as_deref(),
-            Some("cargo run && cargo clippy --message-format=json 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo clippy'")
+            Some(g("cargo run && cargo clippy --message-format=json 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo clippy'@G").as_str())
         );
     }
 
@@ -2127,7 +2216,7 @@ error: test failed, to rerun pass `--bin demo`"##;
     #[test]
     fn hook_quotes_the_original_command_for_the_shell() {
         let out = rewritten(r#"cargo test "it's" -- --exact"#).unwrap();
-        assert_eq!(out, r#"cargo test "it's" -- --exact 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test "it'\''s" -- --exact'"#);
+        assert_eq!(out, g(r#"cargo test "it's" -- --exact 2>&1 | /opt/agy/agyfast-rs cli filter 'cargo test "it'\''s" -- --exact'@G"#));
         // The shell hands the filter the original command back byte for byte.
         let echoed = Command::new("sh").arg("-c").arg(format!("printf %s {}", sh_quote(r#"cargo test "it's" $HOME `x`"#))).output().unwrap();
         assert_eq!(String::from_utf8(echoed.stdout).unwrap(), r#"cargo test "it's" $HOME `x`"#);
@@ -2661,7 +2750,7 @@ error: test failed, to rerun pass `--bin demo`"##;
 
     fn ran(status: Status, command: &str, out: &str, dir: &Path) -> Run {
         let (kind, out) = (kind(command), out.to_string());
-        Run { status, ms: 0, out, kind, injected: false, timeout: 1, steps: Vec::new(), command: command.into(), dir: dir.to_path_buf() }
+        Run { status, ms: 0, out, kind, injected: false, timeout: 1, allowed: Duration::from_secs(1), steps: Vec::new(), command: command.into(), dir: dir.to_path_buf() }
     }
 
     #[test]
@@ -2855,6 +2944,125 @@ error: test failed, to rerun pass `--bin demo`"##;
     fn cd_with_inner_quotes_runs_through_the_shell() {
         assert_eq!(split_chain("cd \"my dir\"/sub && pwd"), None);
         assert_eq!(split_chain("cd 'a b' && pwd"), Some(vec![Step::Cd("a b"), Step::Run("pwd")]));
+    }
+
+    #[test]
+    fn silent_test_runs_are_not_judged_but_silent_linters_pass() {
+        let (out, failed) = filter("pytest", "");
+        assert!(!failed && out.lines().next() == Some("[agyfast-rs] pytest (status not judged)") && !out.contains("PASS"), "{out}");
+        assert!(filter("pytest", "\n\n").0.contains("(status not judged)"));
+        assert!(filter("pytest", "===== 3 passed in 0.10s =====").0.starts_with("[agyfast-rs PASS]"));
+        for lint in ["npx tsc --noEmit", "npx eslint src"] {
+            let (out, failed) = filter(lint, "");
+            assert!(!failed && out.starts_with("[agyfast-rs PASS]"), "{out}");
+        }
+    }
+
+    #[test]
+    fn sh_candidates_follow_path_git_and_install_roots_in_order() {
+        let p = |parts: &[&str]| parts.iter().fold(PathBuf::from("/"), |acc, s| acc.join(s));
+        let path = std::env::join_paths([p(&["t", "Git", "cmd"]), p(&["usr", "bin"])]).unwrap();
+        let (pf, la) = (p(&["pf"]), p(&["la"]));
+        let got = sh_candidates(Some(&path), Some(pf.as_os_str()), Some(la.as_os_str()), |d| d.ends_with("cmd"));
+        let want = [
+            p(&["t", "Git", "cmd", "sh.exe"]),
+            p(&["usr", "bin", "sh.exe"]),
+            p(&["t", "Git", "bin", "sh.exe"]),
+            p(&["t", "Git", "usr", "bin", "sh.exe"]),
+            p(&["pf", "Git", "bin", "sh.exe"]),
+            p(&["pf", "Git", "usr", "bin", "sh.exe"]),
+            p(&["la", "Programs", "Git", "bin", "sh.exe"]),
+            p(&["la", "Programs", "Git", "usr", "bin", "sh.exe"]),
+        ];
+        assert_eq!(got, want);
+        assert!(sh_candidates(None, None, None, |_| true).is_empty());
+    }
+
+    #[test]
+    fn shell_problem_stops_posix_without_sh_and_cmd_in_unc_dirs() {
+        let here = Path::new(".");
+        let unc = Path::new(r"\\server\share\repo");
+        for c in ["cargo test\ncargo build", "cargo test | tee out.log", "ls"] {
+            assert!(shell_problem(c, here, false).is_some_and(|e| e.contains("no sh.exe found")), "{c}");
+            assert_eq!(shell_problem(c, here, true), None, "{c}");
+        }
+        assert_eq!(shell_problem("cargo test", here, false), None);
+        assert!(shell_problem("cargo test", unc, false).is_some_and(|e| e.contains(r"UNC directory \\server\share\repo")));
+        // With sh found, a plain command still goes to cmd.exe; a POSIX one runs under sh as before.
+        assert!(shell_problem("cargo test", unc, true).is_some());
+        assert_eq!(shell_problem("ls", unc, true), None);
+        assert!(shell_problem("cargo test", Path::new(r"\\?\UNC\server\share"), false).is_some());
+        assert!(shell_problem("cargo test", Path::new("//wsl.localhost/Ubuntu/home"), false).is_some());
+        assert_eq!(shell_problem("cargo test", Path::new(r"\\?\C:\repo"), false), None);
+        assert_eq!(shell_problem("cargo test", Path::new(r"C:\repo"), false), None);
+    }
+
+    #[test]
+    fn windows_stateful_steps_run_the_chain_as_one_shell() {
+        use Step::Run;
+        for parts in [
+            [r".venv\Scripts\activate", "pytest"],
+            ["conda activate x", "pytest"],
+            ["call x.bat", "cargo build"],
+            ["CALL env", "cargo build"],
+            ["chdir sub", "cargo test"],
+            ["D:", "cargo test"],
+            ["build.cmd", "cargo test"],
+            [r".\scripts\env.BAT", "cargo test"],
+            ["setlocal", "cargo test"],
+            ["path C:\\x", "cargo test"],
+            [r"cd D:\work", "cargo test"],
+        ] {
+            assert_eq!(chain_steps(parts.to_vec(), true), None, "{parts:?}");
+        }
+        assert_eq!(chain_steps(vec!["cargo check", "cargo test"], true), Some(vec![Run("cargo check"), Run("cargo test")]));
+        assert_eq!(chain_steps(vec!["cd sub", "cargo test"], true), Some(vec![Step::Cd("sub"), Run("cargo test")]));
+        // Only cmd.exe has this state.
+        assert_eq!(chain_steps(vec!["build.cmd", "cargo test"], false), Some(vec![Run("build.cmd"), Run("cargo test")]));
+    }
+
+    #[test]
+    fn needs_sh_routes_posix_tools_but_not_cmd_namesakes() {
+        for c in ["cargo test | tee out.log", "git ls-files | xargs wc -l", "diff a b", "chmod +x run"] {
+            assert!(needs_sh(c), "expected sh route: {c}");
+        }
+        for c in [r#"find "x" f"#, "mkdir a", "sort x", "timeout /t 5"] {
+            assert!(!needs_sh(c), "unexpected sh route: {c}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_report_states_the_time_given() {
+        let dir = tmp();
+        let cwd = dir.path().to_str().unwrap().to_string();
+        let c = cwd.clone();
+        let single = std::thread::spawn(move || run(json!({"cwd": c, "timeoutSec": 3, "commands": [{"command": "sleep 5"}]})).unwrap());
+        let out = run(json!({"cwd": cwd, "concurrency": 1, "timeoutSec": 3, "commands": [{"command": "sleep 2"}, {"command": "sleep 5"}]})).unwrap();
+        let late = out.split("## [TIMEOUT").nth(1).unwrap_or_default();
+        assert!(!late.contains("after 3s") && (late.contains("TIMED OUT after 1.") || late.contains("TIMED OUT after 0.9")), "{out}");
+        assert!(late.contains("(the rest of the 3s limit was used by earlier commands)"), "{out}");
+        let single = single.join().unwrap();
+        assert!(single.contains("TIMED OUT after 3s, process group killed") && !single.contains("the rest of"), "{single}");
+    }
+
+    #[test]
+    fn locations_keep_paths_with_spaces_longest_first() {
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(locations("my proj/a.py:2: error: boom"), [(owned(&["my proj/a.py", "proj/a.py"]), 2)]);
+        assert_eq!(locations(r"C:\My Project\src\a.ts(12,4): error TS2322"), [(owned(&[r"C:\My Project\src\a.ts", r"Project\src\a.ts"]), 12)]);
+        assert_eq!(locations("ERROR: lint 'x y/b.py:3:1: bad'"), [(owned(&["x y/b.py", "y/b.py"]), 3)]);
+        assert_eq!(locations("a.go:5:2: x\nC:\\r\\a.ts:7: y\nb.ts(9): z"), [(owned(&["a.go"]), 5), (owned(&[r"C:\r\a.ts"]), 7), (owned(&["b.ts"]), 9)]);
+        assert!(locations("  --> src/main.rs:6:18\n  3:7  error  x\na.py:12:grep hit").is_empty());
+
+        let dir = tmp();
+        let p = dir.path();
+        for (f, word) in [("my proj/a.py", "real"), ("proj/a.py", "decoy")] {
+            std::fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+            std::fs::write(p.join(f), (1..=5).map(|i| format!("{word} {i}\n")).collect::<String>()).unwrap();
+        }
+        let ctx = source_context(&ran(Status::Fail("exit 1".into()), "mypy .", "my proj/a.py:2: error: boom", p), "body", 1000).unwrap();
+        assert!(ctx.contains("@ my proj/a.py:1-4") && ctx.contains("> 2 | real 2") && !ctx.contains("decoy"), "{ctx}");
     }
 
     #[test]

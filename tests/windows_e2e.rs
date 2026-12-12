@@ -199,6 +199,32 @@ fn checks_preserve_non_ascii_backslashes_ntstatus_and_posix_sh() {
 }
 
 #[test]
+fn stateful_chain_runs_in_one_shell_and_posix_without_sh_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    fs::write(dir.path().join("env.bat"), "@set AGY_T=ok\r\n").unwrap();
+    fs::write(dir.path().join("show.bat"), "@echo val=%AGY_T%\r\n").unwrap();
+    let out = Command::new(BIN).args(["cli", "check", "--cwd", cwd, "--full", "call env.bat && show.bat"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("val=ok"), "the batch file's variable did not reach the next step:\n{text}");
+
+    // No sh anywhere: PATH is System32 only, and both Git install roots point at an empty directory.
+    let empty = tempfile::tempdir().unwrap();
+    let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let marker = dir.path().join("ran.txt");
+    let out = Command::new(BIN)
+        .args(["cli", "check", "--cwd", cwd, "--full", "echo one > ran.txt\necho two"])
+        .env("PATH", &sys)
+        .env("ProgramFiles", empty.path())
+        .env("LOCALAPPDATA", empty.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ERROR") && !text.contains("1/1 passed"), "{text}");
+    assert!(!marker.exists(), "a multi-line command ran without sh:\n{text}");
+}
+
+#[test]
 fn search_reports_exclusive_lock_alongside_readable_hits() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -223,8 +249,8 @@ fn bash_hook_chain_follows_filter_verdict() {
     let hook = run_with_stdin(&["hook", "pre-bash"], dir.path(), input.to_string().as_bytes(), &[]);
     let response: Value = serde_json::from_slice(&hook.stdout).unwrap();
     let command = response["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap();
-    // The filter judges the output: the pipeline's status is its verdict, not the child's exit code.
-    for (body, code, verdict) in [("printf '1 failed'; return 5", 1, "FAIL"), ("printf '3 passed'; return 0", 0, "PASS")] {
+    // A FAIL verdict stops the chain, and so does a non-zero exit of the step whatever the filter printed.
+    for (body, code, verdict) in [("printf '1 failed'; return 5", 1, "FAIL"), ("printf '3 passed'; return 0", 0, "PASS"), ("printf '3 passed'; return 5", 1, "PASS")] {
         let output = Command::new(&bash).args(["-c", &format!("pytest() {{ {body}; }}; {command}")]).current_dir(dir.path()).output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("[agyfast-rs {verdict}]")));
@@ -301,9 +327,12 @@ fn mcp_stdio_handles_windows_paths_and_hidden_globs() {
 /// The workspace path as the binary sees it: canonical, without `\\?\`; lengths below are measured on it.
 fn plain(p: &Path) -> String {
     let s = p.canonicalize().unwrap().to_str().unwrap().to_string();
-    let s = s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s);
-    assert!(s.is_ascii(), "{s}");
-    s
+    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+}
+
+/// Path length as Windows counts it (UTF-16 units): a non-ASCII user name is longer in bytes.
+fn wlen(s: &str) -> usize {
+    s.encode_utf16().count()
 }
 
 fn edit_ok(dir: &Path, payload: Value, envs: &[(&str, &std::ffi::OsStr)]) -> String {
@@ -321,17 +350,21 @@ fn hunk(path: &str, target: &str, replacement: &str) -> Value {
 fn edit_creates_and_edits_long_paths() {
     let dir = tempfile::tempdir().unwrap();
     let base = plain(dir.path());
+    if wlen(&base) > 200 {
+        eprintln!("skipped: TEMP is {} characters, too long to build the 250-270 character fixtures", wlen(&base));
+        return;
+    }
 
-    let name = "n".repeat(256 - base.len() - 1);
+    let name = "n".repeat(256 - wlen(&base) - 1);
     let full = format!(r"{base}\{name}");
-    assert_eq!(full.len(), 256);
+    assert_eq!(wlen(&full), 256);
     edit_ok(dir.path(), json!({"edits": [{"path": name, "create": "v1\n"}]}), &[]);
     edit_ok(dir.path(), hunk(&name, "v1", "v2"), &[]);
     assert_eq!(fs::read_to_string(&full).unwrap(), "v2\n");
 
-    let deep = format!(r"{}\{}", "d".repeat(200), "f".repeat(270usize.saturating_sub(base.len() + 202).max(1)));
+    let deep = format!(r"{}\{}", "d".repeat(200), "f".repeat(270usize.saturating_sub(wlen(&base) + 202).max(1)));
     let full = format!(r"{base}\{deep}");
-    assert!(full.len() >= 265, "{}", full.len());
+    assert!(wlen(&full) >= 265, "{}", wlen(&full));
     edit_ok(dir.path(), json!({"edits": [{"path": deep, "create": "v1\n"}]}), &[]);
     edit_ok(dir.path(), hunk(&deep, "v1", "v2"), &[]);
     set_readonly(Path::new(&full), true);
@@ -341,9 +374,9 @@ fn edit_creates_and_edits_long_paths() {
     set_readonly(Path::new(&full), false);
 
     // A short name in a 250-character directory: the temp file next to it passes 260.
-    let long_dir = "L".repeat(250 - base.len() - 1);
+    let long_dir = "L".repeat(250 - wlen(&base) - 1);
     fs::create_dir(dir.path().join(&long_dir)).unwrap();
-    assert_eq!(format!(r"{base}\{long_dir}").len(), 250);
+    assert_eq!(wlen(&format!(r"{base}\{long_dir}")), 250);
     let a = format!(r"{long_dir}\a");
     edit_ok(dir.path(), json!({"edits": [{"path": a, "create": "x\n"}]}), &[]);
     edit_ok(dir.path(), hunk(&a, "x", "y"), &[]);

@@ -10,7 +10,7 @@ const USAGE: &str = "agyfast-rs <mcp | hook session-start | hook pre-bash | cli 
   cli --help           one-shot tool calls for shells and swarm workers";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let code = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["mcp"] => mcp::serve(),
         ["hook", "session-start", ..] => {

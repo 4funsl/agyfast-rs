@@ -181,14 +181,18 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let Ok(src) = read_text(path) else { return outline_file(path, shown) };
     let lines: Vec<&str> = src.lines().collect();
+    // Named symbols a missed name is compared with: (name, first line, last line).
+    let known: Vec<(String, usize, usize)>;
     // Per name, the (first, last) lines of every definition it matches.
     let hits: Vec<Vec<(usize, usize)>> = if let Some((lang, query)) = spec(&ext) {
         let Some(entries) = tree_entries(lang, query, &src) else {
             return format!("Could not parse {shown}; outline follows:\n{}", outline_text(path, shown, &src));
         };
+        known = entries.iter().filter(|e| e.collapse.is_none() && !e.name.is_empty()).map(|e| (e.name.clone(), e.lines.0, e.lines.1)).collect();
         names.iter().map(|name| tree_find(&entries, name)).collect()
     } else if let Some(scan) = scanner(path) {
         let syms = scan(&lines);
+        known = syms.iter().filter(|s| !s.name.is_empty()).map(|s| (s.name.clone(), s.start, s.end)).collect();
         names
             .iter()
             .map(|name| {
@@ -207,7 +211,7 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
     let mut missing = Vec::new();
     for (name, found) in names.iter().zip(hits) {
         if found.is_empty() {
-            missing.push(format!("`{name}`"));
+            missing.push(name.as_str());
         }
         for (first, end) in found {
             let mut s = first;
@@ -222,12 +226,59 @@ fn definitions(path: &Path, shown: &str, names: &[String]) -> String {
             ranges.push(Ok((s as i64, end as i64)));
         }
     }
-    let note = || format!("No definition named {} in {shown}; outline follows:\n{}", missing.join(", "), outline_text(path, shown, &src));
+    // A missed name costs a line of close names, not the whole outline; with nothing to offer, the outline.
+    let note = || match closest(&known, &missing, shown) {
+        Some(t) => t,
+        None => format!("No definition named {} in {shown}; outline follows:\n{}", missing.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", "), outline_text(path, shown, &src)),
+    };
     match (ranges.is_empty(), missing.is_empty()) {
         (true, _) => note(),
         (false, true) => slice_text(shown, &src, &ranges),
         (false, false) => format!("{}\n{}", slice_text(shown, &src, &ranges), note()),
     }
+}
+
+/// One "not found" line per missed name with up to 8 of the closest `known` symbols (same name in
+/// another case, then a substring either way, then edit distance), and how to get the full outline.
+fn closest(known: &[(String, usize, usize)], missing: &[&str], shown: &str) -> Option<String> {
+    if known.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = missing
+        .iter()
+        .map(|name| {
+            // `Outer::inner` and `schema.table`: the last part is what was misspelled.
+            let q = name.rsplit(['.', ':']).next().unwrap_or(name).to_lowercase();
+            let mut ranked: Vec<(u8, usize, &(String, usize, usize))> = known
+                .iter()
+                .map(|k| {
+                    let n = k.0.to_lowercase();
+                    (if n == q { 0 } else if n.contains(&q) || q.contains(&n) { 1 } else { 2 }, levenshtein(&n, &q), k)
+                })
+                .collect();
+            ranked.sort_by_key(|(tier, dist, k)| (*tier, *dist, k.1));
+            ranked.dedup_by_key(|(_, _, k)| *k);
+            let list: Vec<String> = ranked.iter().take(8).map(|(_, _, k)| format!("{} {}", k.0, span(k.1, k.2))).collect();
+            format!("No definition named `{name}` in {shown}; closest: {}", list.join(", "))
+        })
+        .collect();
+    out.push(format!("(`outline` of {shown} without `#Name` gives the full outline)"));
+    Some(out.join("\n"))
+}
+
+/// Edit distance between two strings, by chars.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = std::mem::replace(&mut row[0], i + 1);
+        for (j, cb) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (diag + usize::from(ca != *cb)).min(up + 1).min(row[j] + 1);
+            diag = up;
+        }
+    }
+    row[b.len()]
 }
 
 /// Line ranges of the definitions `name` (`Outer::inner` or `Outer.inner` for nesting) matches.
@@ -1092,15 +1143,43 @@ mod tests {
         let out = defs(&files, &["a.rs#Args,run", "a.rs#Collect::inner"]);
         assert_eq!(out, "## Slice: a.rs (20 lines)\n--- L3-7 ---\n3: /// Doc.\n4: #[derive(Debug)]\n5: pub struct Args {\n6:     x: u8,\n7: }\n--- L9-9 ---\n9: fn run() {}\n--- L13-13 ---\n13:     fn inner(&self) {}");
         assert!(defs(&files, &["a.rs#Collect"]).contains("--- L11-14 ---"));
-        assert!(defs(&files, &["a.rs#Args::inner"]).starts_with("No definition named `Args::inner` in a.rs; outline follows:\n## a.rs (20 lines)\nL1 (1 import)"));
+        let miss = defs(&files, &["a.rs#Args::inner"]);
+        assert!(miss.starts_with("No definition named `Args::inner` in a.rs; closest: inner L13, ") && !miss.contains("(1 import)"), "{miss}");
         assert!(defs(&files, &["a.rs#tests"]).contains("--- L16-20 ---\n16: #[cfg(test)]"));
         assert!(defs(&files, &["a.rs#one"]).contains("--- L18-19 ---\n18:     #[test]\n19:     fn one() {}"));
         // Found and unknown names together, mixed with a plain path: a file this small comes back whole.
         let out = defs(&files, &["a.rs#run,nope", "a.rs"]);
         let plain = format!("## a.rs (20 lines)\n{}", outline("rs", src));
         let whole = slice_text("a.rs", src, &[Ok((1, 20))]);
-        assert_eq!(out, format!("## Slice: a.rs (20 lines)\n--- L9-9 ---\n9: fn run() {{}}\nNo definition named `nope` in a.rs; outline follows:\n{plain}\n\n{whole}"));
+        assert!(out.starts_with("## Slice: a.rs (20 lines)\n--- L9-9 ---\n9: fn run() {}\nNo definition named `nope` in a.rs; closest: "), "{out}");
+        assert!(out.ends_with(&format!("without `#Name` gives the full outline)\n\n{whole}")) && !out.contains(&plain), "{out}");
         assert_eq!(defs(&files, &["a.rs"]), whole);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn a_missed_name_lists_closest_symbols_not_the_outline() {
+        let src = "use a;\n\nfn run() {}\n\npub fn parse_config() {\n    1;\n}\n\nstruct Cache;\n";
+        let files = [("lib.rs", src)];
+        let out = defs(&files, &["lib.rs#parse_confg"]);
+        assert!(out.starts_with("No definition named `parse_confg` in lib.rs; closest: parse_config L5-7, "), "{out}");
+        assert!(out.lines().count() == 2 && !out.contains("(1 import)") && out.contains("without `#Name`"), "{out}");
+        // Found plus missed: source first, then the note; the same name in another case ranks first.
+        let out = defs(&files, &["lib.rs#run,CACHE"]);
+        assert!(out.starts_with("## Slice: lib.rs") && out.contains("3: fn run() {}"), "{out}");
+        assert!(out.contains("\nNo definition named `CACHE` in lib.rs; closest: Cache L9, ") && !out.contains("(1 import)"), "{out}");
+        // At most eight candidates.
+        let many: String = (0..12).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        let out = defs(&[("m.rs", &many)], &["m.rs#zzz"]);
+        assert_eq!(out.lines().next().unwrap().matches(" L").count(), 8, "{out}");
+        assert_eq!((levenshtein("", "abc"), levenshtein("kitten", "sitting"), levenshtein("same", "same")), (3, 3, 0));
+    }
+
+    #[test]
+    fn a_missed_name_in_a_scanned_file_lists_its_symbols() {
+        let sql = "CREATE TABLE orders (id int);\nCREATE TABLE users (id int);\n";
+        let out = defs(&[("q.sql", sql)], &["q.sql#order"]);
+        assert!(out.starts_with("No definition named `order` in q.sql; closest: orders L1") && !out.contains("## q.sql"), "{out}");
     }
 
     #[cfg(feature = "lang-rust")]
@@ -1226,7 +1305,8 @@ mod tests {
         let out = call(&files, &["db/schema.sql#parcels"], None);
         assert_eq!(out, "## Slice: db/schema.sql (77 lines)\n--- L4-7 ---\n4: CREATE TABLE parcels (\n5:     id TEXT PRIMARY KEY, -- ; not the end\n6:     note TEXT DEFAULT 'a;b'\n7: );");
         assert_eq!(call(&files, &["Makefile#test-web"], None), "## Slice: Makefile (8 lines)\n--- L3-5 ---\n3: # Web tests.\n4: test-web:\n5: \tcd web && node --test");
-        assert!(call(&files, &["Makefile#nope"], None).starts_with("No definition named `nope` in Makefile; outline follows:\n## Makefile (8 lines)\nL4-5 target test-web"));
+        let miss = call(&files, &["Makefile#test-wb"], None);
+        assert!(miss.starts_with("No definition named `test-wb` in Makefile; closest: test-web L4-5") && !miss.contains("## Makefile"), "{miss}");
         let syms = symbols_in(Path::new("db/schema.sql"), &schema);
         assert_eq!(syms[0], (4, 7, "table parcels".to_string()));
         // A qualified name matches in full; a bare one matches every schema's table.

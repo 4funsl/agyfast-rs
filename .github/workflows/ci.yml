@@ -30,8 +30,8 @@ jobs:
       - name: Crate and plugin versions match
         shell: bash
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          grep -q "\"version\": \"$v\"" plugin/plugin.json
+          v=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          tr -d '\r' < plugin/plugin.json | grep -q "\"version\": \"$v\""
       - name: Test
         run: cargo test --locked
       - name: Clippy

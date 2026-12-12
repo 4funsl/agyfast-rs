@@ -49,12 +49,12 @@ curl -fsSL "https://github.com/4funsl/agyfast-rs/releases/download/$v/agyfast-rs
 $v = (irm https://api.github.com/repos/4funsl/agyfast-rs/releases/latest).tag_name
 $n = "agyfast-rs-$v-x86_64-pc-windows-msvc"
 iwr "https://github.com/4funsl/agyfast-rs/releases/download/$v/$n.zip" -OutFile "$n.zip"
-Expand-Archive "$n.zip" .; & ".\$n\install.ps1"
+Expand-Archive "$n.zip" .; powershell -NoProfile -ExecutionPolicy Bypass -File ".\$n\install.ps1"
 ```
 
 You can also download an archive by hand from
 [Releases](https://github.com/4funsl/agyfast-rs/releases), check it against `SHA256SUMS`, unpack it
-and run `./install.sh` (or `.\install.ps1`) inside. On macOS an archive downloaded with a browser
+and run `./install.sh` (or `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`) inside. On macOS an archive downloaded with a browser
 is quarantined: run `xattr -dr com.apple.quarantine .` in the unpacked folder first.
 
 **From source.** Requires a recent stable [Rust](https://rustup.rs) toolchain.
@@ -70,7 +70,7 @@ git clone https://github.com/4funsl/agyfast-rs && cd agyfast-rs
 
 ```powershell
 git clone https://github.com/4funsl/agyfast-rs; cd agyfast-rs
-.\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 Either way the installer puts the plugin in `~/.gemini/config/plugins/agyfast-rs`
