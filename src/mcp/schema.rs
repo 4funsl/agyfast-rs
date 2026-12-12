@@ -118,7 +118,8 @@ mod tests {
         let rules = include_str!("../../plugin/rules/AGENTS.md");
         assert!(rules.contains("Never spend a turn on `update_steps` alone"));
         assert!(rules.contains("Send a `check` or `search` in the same turn as the `read_file` calls") && rules.contains("`symbol`"));
-        assert!(!rules.contains(">=3 files") && rules.contains("independent"), "bestEffort is chosen by independence, not file count");
+        // The independence note for `bestEffort` lives in the tool schema: in the rules row it cost 5 turns per hard run.
+        assert!(super::tools().to_string().contains("Only for edits that do not depend on each other"));
         assert!(rules.len() <= 2900, "{} bytes", rules.len());
     }
 }
